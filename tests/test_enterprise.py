@@ -179,7 +179,8 @@ def test_payloads_are_encrypted_in_the_database(store_url):
                                 out.append(json.dumps(row, default=str))
                     return "\n".join(out)
             stored = await asyncio.to_thread(dump)
-            assert "1111" not in stored and "enc:1:k1:" in stored and "sam" in stored     # payloads sealed; the key name is not
+            # Payloads are sealed; the key name is not. (Not a bare "1111": a timestamp can contain those digits.)
+            assert "-1111" not in stored and '"1111' not in stored and "enc:1:k1:" in stored and "sam" in stored
             with pytest.raises(RuntimeError, match="encryption keys"):
                 await plain.get(inv)                                                      # no keys, no reading
             rotated = Runtime(store_url, encryption=Encryption(StaticKeys({"k2": key2, "k1": key1})))
