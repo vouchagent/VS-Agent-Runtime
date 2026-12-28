@@ -4,7 +4,8 @@
 [![licence: Apache 2.0](https://img.shields.io/badge/licence-Apache%202.0-blue.svg)](LICENSE)
 ![python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
-A durable execution runtime for agents and backends, written in Python.
+A durable execution runtime for agents and backends. Handlers are written in
+Python, or in TypeScript with the SDK in this repository.
 
 You write ordinary async functions. The runtime writes every step they take to
 a journal in SQLite or PostgreSQL, so an invocation:
@@ -16,8 +17,8 @@ a journal in SQLite or PostgreSQL, so an invocation:
 - can be watched, paused, resumed, cancelled or killed from outside.
 
 It has no dependencies beyond the Python standard library. PostgreSQL support,
-the HTTP API and the model adapters use packages you install only if you want
-them.
+the HTTP API, encryption, tracing and the model adapters use packages you
+install only if you want them.
 
 ```python
 import asyncio
@@ -46,19 +47,35 @@ asyncio.run(main())
 
 **Contents:** [Install](#install) · [What it gives you](#what-it-gives-you) · [How it works](#how-it-works) ·
 [The handler context](#the-handler-context) · [Changing code that is in flight](#changing-code-that-is-in-flight) ·
-[Flow control](#flow-control) · [Agents](#agents) · [Running it](#running-it) · [The console](#the-console) ·
-[Running it for an organisation](#running-it-for-an-organisation) · [Scale](#scale) ·
-[What is not built](#what-is-not-built) · [Tests](#tests)
+[Flow control](#flow-control) · [Agents](#agents) · [Streaming](#streaming) · [Schedules](#schedules) ·
+[Event sources](#event-sources) · [Running it](#running-it) · [The console](#the-console) ·
+[Running it for an organisation](#running-it-for-an-organisation) · [Other languages](#other-languages) ·
+[Scale](#scale) · [What is not built](#what-is-not-built) · [Tests](#tests)
+
+More: [deploying on Kubernetes](docs/deploy.md) · [agent frameworks](docs/frameworks.md) ·
+[TypeScript SDK](sdk/typescript/README.md) · [changelog](CHANGELOG.md)
 
 ## Install
 
 ```
-pip install "vs-agent-runtime @ git+https://github.com/vouchagent/VS-Agent-Runtime"
 pip install "vs-agent-runtime[postgres,http] @ git+https://github.com/vouchagent/VS-Agent-Runtime"
 ```
 
-Python 3.11 or newer. `postgres` adds the PostgreSQL driver, `http` adds the
-HTTP API.
+Python 3.11 or newer. The package is built for PyPI as `vs-agent-runtime`
+(see [Releasing](CONTRIBUTING.md#releasing)); once a release is published
+there, `pip install "vs-agent-runtime[postgres,http]"` does the same.
+
+| Extra | Adds | For |
+|---|---|---|
+| `postgres` | `psycopg` | PostgreSQL |
+| `http` | `starlette`, `uvicorn` | The HTTP API and the console |
+| `crypto` | `cryptography` | [Encryption of what is stored](#running-it-for-an-organisation) |
+| `otel` | `opentelemetry-api` | [Tracing](#running-it-for-an-organisation) |
+| `aws` | `boto3` | SQS as an event source, AWS KMS for keys |
+| `kafka` | `confluent-kafka` | Kafka as an event source |
+| `all` | the first four | |
+
+There is also a [container image and a Helm chart](docs/deploy.md).
 
 ## What it gives you
 
@@ -72,9 +89,13 @@ HTTP API.
 | **Flow control** | Limits on how many invocations run at once, and how many start per period, by any scope you name: a tenant, a user, a model, a downstream system. Limits combine. |
 | **Parallel steps** | Steps started together with `asyncio.gather` run at the same time and are journaled in a fixed order. |
 | **Versions** | A handler can be registered in several versions. An invocation finishes on the version it started on; `ctx.patched` guards a small change inside one handler. |
-| **Operations** | A worker you can run many of, a command line, an HTTP API, a web console, the full journal of every invocation, pause, resume, cancel with clean-up, kill, restart. |
-| **For an organisation** | Named tokens with viewer, operator and admin roles, an audit trail of every change, Prometheus metrics, health and readiness addresses, a capped connection pool, and tables that upgrade themselves. |
-| **Agents** | A durable model-and-tools loop with human approval, adapters for Claude, OpenAI, Amazon Bedrock and Gemini, and a decorator that makes any framework's tools and model calls durable. |
+| **Schedules** | Start a handler on a cron line or a fixed gap. Each due time starts it once, however many workers run. |
+| **Event sources** | Signed webhooks, SQS and Kafka turn outside events into invocations, each event starting one invocation. |
+| **Streaming** | `ctx.emit` sends partial output (a model's words, progress) to whoever is watching, over Python or server-sent events. |
+| **Operations** | A worker you can run many of, a command line, an HTTP API, a web console, the full journal of every invocation, pause, resume, cancel with clean-up, kill, restart, and the same actions on everything that matches a filter. |
+| **For an organisation** | Namespaces that keep teams apart, tokens with roles tied to namespaces, encryption of what is stored with your own keys, an audit trail of every change from any route, retention rules and erasure by key, OpenTelemetry traces with token and cost counts, alerts to a webhook or Slack, Prometheus metrics, a container image and Helm chart. |
+| **Agents** | A durable model-and-tools loop with human approval and streamed output, adapters for Claude, OpenAI, Amazon Bedrock and Gemini, a decorator that makes any framework's tools and model calls durable, and worked recipes for LangGraph, OpenAI Agents SDK, Microsoft Agent Framework and Claude Agent SDK. |
+| **Other languages** | A TypeScript SDK whose worker runs durable handlers written in TypeScript. Python and TypeScript handlers call each other by name. |
 
 ## How it works
 
@@ -106,6 +127,10 @@ where even that is not acceptable.
 # steps
 value = await ctx.step("name", fn, *args, retry=RetryPolicy(max_attempts=5), timeout=30)
 value = await ctx.step("send", send_email, to, body, at_most_once=True)
+
+# partial output for whoever is watching, and what a model call used
+ctx.emit({"type": "text", "text": "..."})
+ctx.record_usage("model-name", input_tokens=120, output_tokens=30)
 
 # waits
 await ctx.sleep(seconds)
@@ -330,9 +355,83 @@ For a replay to follow the same path, everything that decides what happens
 next must be a step: wrap the model call as well as the tools. Where a
 framework will not let you supply the model call, run its whole `run()` as one
 step instead; you keep durable waits, approvals and retries around it, and
-lose only the resume in the middle of a run. Steps started side by side (a
-framework running tools in parallel) are run one after another in a fixed
-order.
+lose only the resume in the middle of a run.
+
+[docs/frameworks.md](docs/frameworks.md) has a worked recipe, an example that
+runs with no key and tests for each of **LangGraph**, **OpenAI Agents SDK**,
+**Microsoft Agent Framework** and **Claude Agent SDK**, with what was checked
+and what each one cannot do. Read its "Rules for all four" first: two of the
+frameworks turn a tool's exception into a message for the model, which would
+hide a cancellation unless you add the small guard shown there.
+
+## Streaming
+
+`ctx.emit` sends something to whoever is watching an invocation, at once:
+
+```python
+@agents.handler()
+async def answer(ctx, question):
+    async def ask():
+        async with client.messages.stream(...) as stream:
+            async for text in stream.text_stream:
+                ctx.emit({"type": "text", "text": text})
+            return (await stream.get_final_message()).content[0].text
+    return await ctx.step("ask", ask)
+```
+
+```python
+async for event in rt.stream(invocation_id):       # ends when the invocation ends
+    print(event["data"])
+```
+
+Over HTTP it is server-sent events: `GET /v1/invocations/{id}/stream`, with
+`Last-Event-ID` or `?after=` to carry on after a dropped connection.
+`vsrt tail <id>` prints it. The console shows it on the invocation's page.
+
+`run_agent(..., stream=True)` does this for you: it emits the model's text, each
+tool call and each tool result. The Claude and OpenAI Chat adapters pass the
+text on piece by piece when given an async client; the other adapters emit
+each turn's text whole.
+
+A stream is a live view, not part of the journal. A step that is tried again
+sends its events again, marked with the step's name and the number of the try
+(`event["step"]`, `event["attempt"]`), so a watcher can drop the earlier ones.
+Events are kept with the invocation and removed with it.
+
+## Schedules
+
+```python
+await rt.schedule("morning-report", report, cron="0 7 * * mon-fri", tz="Europe/London")
+await rt.schedule("sweep", sweep, every=300, overlap="skip")
+```
+
+Call it when your application starts. A schedule is kept by name, so asking
+again changes it and never doubles it. Each due time starts the handler once,
+however many workers are running. Times missed while nothing was running are
+not made up: the handler runs once, then the schedule carries on from now.
+`overlap="skip"` leaves a time out if the last run has not ended. Cron lines
+have five fields, with names, ranges, lists and steps, in the time zone you
+give (UTC if none). `vsrt schedules`, `schedule-set`, `schedule-pause`,
+`schedule-resume` and `schedule-rm`, the HTTP API and the console manage them.
+
+## Event sources
+
+Each of these starts one invocation for each event and uses the event's own id
+as the idempotency key, so an event delivered twice starts nothing new.
+
+```python
+from vsruntime.sources import webhook, consume_sqs, consume_kafka
+
+# POST /v1/events/billing  with the body's HMAC-SHA256 in X-Signature
+webhook(rt, "billing", on_invoice, secret=os.environ["BILLING_SECRET"], id_field="event.id", key_field="customer")
+
+await consume_sqs(rt, queue_url, on_message)        # deleted from the queue only after the invocation is stored
+await consume_kafka(rt, consumer, on_record)        # offset committed only after the invocation is stored
+```
+
+A webhook needs no token: the signature is the check (`verify=` takes your own
+function for systems that sign another way). `vsrt source-sqs` and
+`vsrt source-kafka` run the two consumers as processes of their own.
 
 ## Running it
 
@@ -348,7 +447,19 @@ vsrt pause <id> | resume <id> | cancel <id> | kill <id>
 vsrt resolve-step <id> <entry> complete --value '"sent"'
 vsrt limit-set 'tenant:*' --max-concurrent 5
 vsrt purge --older-than 30
+
+vsrt ls --namespace team-a --handler place
+vsrt bulk resume --status paused --service orders --dry-run     # then without --dry-run
+vsrt tail <id>                                                  # what it streams
+vsrt schedule-set nightly reports.build --cron '0 2 * * *' --app app:rt
+vsrt erase customers <key>                                      # everything kept for one key
+vsrt alerts
+vsrt keygen                                                     # a key for VSRT_ENCRYPTION_KEYS
 ```
+
+`vsrt worker` stops cleanly on `SIGTERM`: it hands its work back and another
+worker carries on at once. `--health-port` gives it an address for a liveness
+probe, and `--namespace` ties it to some namespaces.
 
 The HTTP API mirrors this, so a service in any language can start, watch and
 answer invocations:
@@ -362,13 +473,20 @@ answer invocations:
 | `POST /v1/invocations/{id}/steps/{entry}` | Decide a step whose outcome is unknown. |
 | `POST /v1/callbacks/{id}/{resolve\|reject}` | Answer a callback. |
 | `POST /v1/promises/{workflow}/{key}/{name}/{resolve\|reject}` | Settle a workflow promise. |
-| `GET /v1/state/{service}/{key}` | Read a key's state. |
+| `GET /v1/invocations/{id}/stream` | What it emits, as server-sent events. |
+| `POST /v1/bulk/{resume\|pause\|cancel\|kill\|restart}?status=&service=&handler=&key=&dry_run=` | Act on everything that matches. `status` is required. |
+| `GET /v1/schedules`, `PUT`/`DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/{pause\|resume}` | Manage schedules. |
+| `POST /v1/events/{source}` | A signed webhook from an outside system. |
+| `GET /v1/alerts` | Alerts raised and whether they were delivered. |
+| `GET /v1/state/{service}/{key}`, `DELETE` | Read a key's state; erase everything kept for the key. |
 | `GET /v1/limits`, `PUT`/`DELETE /v1/limits/{scope}` | Manage limits. |
 | `GET /v1/audit?target=&actor=` | Who changed what. |
-| `GET /v1/whoami`, `/v1/handlers`, `/v1/counts` | The caller's name and role, the handlers and their versions, counts by status. |
+| `GET /v1/whoami`, `/v1/handlers`, `/v1/counts` | The caller's name, role and namespaces; the handlers and their versions; counts by status and `due`, the number waiting for a worker now. |
+| `POST /v1/worker/{register\|claim\|heartbeat\|op}` | The protocol a worker in another language speaks. Needs the `worker` role. |
 | `GET /metrics`, `/health`, `/ready` | Prometheus metrics (needs a token), liveness, and whether the database answers. |
 
-Every `/v1` address and `/metrics` needs `Authorization: Bearer <token>`. The
+Add `?namespace=` to work in one namespace. Every `/v1` address except
+`/v1/events` and `/metrics` needs `Authorization: Bearer <token>`. The
 server refuses to start without a token unless you pass `--no-auth`, which is
 allowed only on `127.0.0.1`. Put the API behind TLS.
 
@@ -388,11 +506,21 @@ await worker.stop()        # hands work in flight back at once
 
 - **Overview**: counts by status, the invocations that need a person,
   handlers with their versions, limits and their use.
-- **Invocations**: filter by status, service and key; open one by id.
-- **One invocation**: what it is waiting for, input, result or error, the
-  journal, the invocations it called. Pause, resume, cancel, kill, start
-  again as new, send a signal, and decide a step whose outcome is unknown.
-- **Start one**, **State** for a key, **Limits**, and the **Audit trail**.
+- **Needs attention**: everything paused and everything failed, with the
+  reason, and one button to resume or start again all of them; the alerts
+  raised and whether each was delivered.
+- **Invocations**: filter by status, service, handler and key; open one by
+  id. With a status chosen, act on every invocation that matches: the first
+  press counts them, the second does it.
+- **One invocation**: what it is waiting for, its live output as it is
+  streamed, input, result or error, the journal, the invocations it called.
+  Pause, resume, cancel, kill, start again as new, send a signal, and decide a
+  step whose outcome is unknown.
+- **Schedules**: what is set, when each runs next and its last run; hold,
+  resume, remove, add.
+- **Start one**, **State** for a key (with erase), **Limits**, and the
+  **Audit trail**.
+- A **namespace** picker when the token can see more than one.
 
 It shows only what the signed-in token's role allows. It is plain HTML, CSS
 and JavaScript inside the package: no build step and no requests to anywhere
@@ -402,13 +530,30 @@ browser tab only. `create_app(..., console=False)` leaves it out.
 
 ## Running it for an organisation
 
+**Namespaces.** Every invocation, key, schedule and audit entry belongs to a
+namespace. The same key or idempotency key in two namespaces are two different
+things, and a handler's calls stay in its own namespace.
+
+```python
+rt = Runtime(url, namespace="team-a")                 # the default for this process
+await rt.submit(place, order, namespace="team-b")     # or name one each time
+await rt.worker(namespaces=["team-a"]).start()        # a worker that only takes one team's work
+```
+
+Each namespace also gets a limit scope, `namespace:<name>`, so
+`vsrt limit-set 'namespace:*' --max-concurrent 50` stops one team from taking
+every worker. Namespaces separate teams that share a deployment. They share
+one database and one set of handlers: for tenants that must not share
+hardware, run a deployment for each.
+
 **Access.** Give each person or system its own token and role in a file:
 
 ```json
 {"tokens": [
-  {"name": "dashboard", "role": "viewer",   "sha256": "<sha-256 of the token, in hex>"},
-  {"name": "on-call",   "role": "operator", "sha256": "..."},
-  {"name": "platform",  "role": "admin",    "sha256": "..."}
+  {"name": "dashboard",  "role": "viewer",   "sha256": "<sha-256 of the token, in hex>"},
+  {"name": "team-a-ops", "role": "operator", "sha256": "...", "namespaces": ["team-a"]},
+  {"name": "platform",   "role": "admin",    "sha256": "..."},
+  {"name": "ts-workers", "role": "worker",   "sha256": "..."}
 ]}
 ```
 
@@ -418,42 +563,158 @@ vsrt serve app:rt --tokens-file tokens.json      # or VSRT_API_TOKENS_FILE
 
 | Role | Can |
 |---|---|
-| `viewer` | Read invocations, journals, state, counts, limits and metrics. |
-| `operator` | Also start invocations and act on them: signal, pause, resume, cancel, kill, restart, decide a step, settle a callback or promise. |
-| `admin` | Also change limits and read the audit trail. |
+| `viewer` | Read invocations, journals, state, counts, schedules, alerts, limits and metrics. |
+| `operator` | Also start invocations and act on them, one or many: signal, pause, resume, cancel, kill, restart, decide a step, settle a callback or promise, hold a schedule. |
+| `admin` | Also change limits and schedules, erase a key, and read the audit trail. |
+| `worker` | Only the worker protocol, for workers in another language. |
 
-With `sha256` the file holds no secret; `"token": "..."` is accepted too, and
-must be at least 16 characters. A single `--token` is one admin.
+A token with `namespaces` sees and changes only those: another namespace's
+invocation does not exist for it, and it cannot read limits or metrics, which
+cover everyone. With `sha256` the file holds no secret; `"token": "..."` is
+accepted too, and must be at least 16 characters. A single `--token` is one
+admin.
 
-**Audit.** Every change made through the API is recorded with the token's
-name, its role, the action and what it was done to. Refused and failed calls
-record nothing. Read it with `GET /v1/audit`, `vsrt audit`, or the console.
-Changes made in Python or with the `vsrt` command line act on the database
-directly and are not in the trail: record them yourself with `rt.audit(...)`
-if you need them.
+**Encryption.** With keys set, inputs, results, errors, journal entries,
+signals, state, promises and streamed events are encrypted with AES-256-GCM
+before they reach the database, and a reader of the database or its backups
+sees none of them.
 
-**Monitoring.** `/metrics` gives invocations by status, and what the server's
-own worker has claimed, completed, failed, retried, parked and had taken
-over. Alert on `vsrt_invocations{status="paused"}` (someone must decide) and
-on a growing `ready` count (not enough workers, or a limit). `/ready` answers
-503 when the database cannot be reached.
+```
+pip install "vs-agent-runtime[crypto]"
+export VSRT_ENCRYPTION_KEYS="$(vsrt keygen)"          # name:base64; several, comma-separated: the first writes, all read
+```
+
+```python
+from vsruntime.crypto import Encryption, EnvelopeKeys, aws_kms
+rt = Runtime(url, encryption=Encryption(aws_kms("alias/vsrt")))      # or VSRT_KMS_KEY_ID
+rt = Runtime(url, encryption=Encryption(EnvelopeKeys(wrap, unwrap))) # any KMS: two functions
+```
+
+With a KMS, the runtime asks it for a data key, keeps the wrapped copy beside
+what it encrypts, and never stores the key itself. To rotate, put a new key
+first and keep the old ones for reading. Every process that touches the
+database needs the keys, the `vsrt` command line included. What stays
+readable, because the runtime finds work by it: service and handler names,
+keys, idempotency keys, headers, statuses, times, limit scopes and the audit
+trail. Do not put secrets in those.
+
+**Audit.** Every change is recorded with who made it, their role, the action,
+what it was done to and its namespace, whichever way it was made: the HTTP API
+(the token's name), the command line (`cli:<user>`) or Python
+(`python:<user>@<host>`, or the name you set):
+
+```python
+from vsruntime import acting_as
+with acting_as("billing-service"):
+    await rt.cancel(invocation_id)
+```
+
+Pause, resume, cancel, kill, restart, bulk actions, deciding a step, limits,
+schedules, purges and erasure are always recorded. Starts and signals are
+recorded when someone is named (always over HTTP and the command line), so a
+service that starts a million invocations in Python does not write a million
+entries unless you ask. Refused and failed calls record nothing. Read the
+trail with `GET /v1/audit`, `vsrt audit` or the console; trim it with
+`vsrt purge-audit --older-than <days>`.
+
+**Retention and erasure.** Say how long an ended invocation is kept:
+
+```python
+rt = Runtime(url, retention=30 * 86400)                    # the default for everything
+@svc.handler(retention=7 * 86400)                          # for one handler
+await rt.submit(place, order, retention=3600)              # for one invocation
+```
+
+Workers remove what is past its time, in batches, with its journal, signals
+and streamed events. With none set, ended invocations stay until
+`vsrt purge --older-than <days>`. Entity state and workflow promises are kept
+either way, since they belong to the key. To delete a person's data,
+`await rt.erase("customers", key)` (or `vsrt erase`, `DELETE /v1/state/...`,
+the console) removes everything kept for one key: its ended invocations, their
+journals, its state and its promises. It refuses while an invocation for the
+key is still going.
+
+**Tracing and cost.** With `opentelemetry-api` installed (`[otel]`) and a
+tracer provider set up as in any application, each run of an invocation is a
+span and each try of a step a span under it. An invocation and everything it
+calls share one trace, across parks, retries, workers and days, and join the
+trace of whatever started them. The trace context travels in the invocation's
+headers.
+
+```python
+rt = Runtime(url, prices={"claude-opus-5-5": (5.00, 25.00)})   # per million tokens: input, output
+
+await ctx.step("ask", ask)       # inside ask: ctx.record_usage(model, input_tokens=..., output_tokens=...)
+```
+
+`record_usage` puts the counts on the step's span (`gen_ai.usage.input_tokens`,
+`gen_ai.usage.output_tokens`, `vsrt.cost`) and in the worker's metrics.
+`run_agent` calls it for every model call.
+
+**Alerts.** Tell an address when an invocation fails for good or stops for a
+person to decide:
+
+```
+export VSRT_ALERT_SLACK_WEBHOOK=https://hooks.slack.com/services/...
+export VSRT_ALERT_WEBHOOK=https://ops.example.com/vsrt        # JSON: kind, invocation_id, namespace, service, handler, reason, at, url
+export VSRT_PUBLIC_URL=https://runs.example.com               # so the alert links to the console
+```
+
+or `rt.alert_to(url, kinds=("paused",), format="slack", namespaces=["team-a"])`.
+The alert is written in the same transaction as the change and sent by a
+worker. One that cannot be delivered is tried again with growing gaps (eight
+tries, about two hours), and only to the address that failed. A pause an
+operator asked for sends nothing. The console's **Needs attention** page lists
+them with or without an address.
+
+**Monitoring.** `/metrics` gives invocations by status
+(`vsrt_invocations{status=}`), the number waiting for a worker now
+(`vsrt_invocations_due`), what the server's own worker has claimed, completed,
+failed, retried, parked and had taken over, and the tokens and cost it has
+recorded (`vsrt_worker_total{what="tokens_in"}`, `vsrt_worker_cost_total`).
+`/ready` answers 503 when the database cannot be reached.
 
 **Database.** Use PostgreSQL. Each process holds at most `pool_size`
 connections (default 10; `Runtime(url, pool_size=...)` or `VSRT_POOL_SIZE`),
 so `processes x pool_size` must stay under the server's connection limit, or
 sit behind a pooler. The tables are created and upgraded by the first process
 that opens them, under a lock; a process older than the tables refuses to
-start. Roll out a new release to every process before relying on a new
-feature. Back up the database as you would any other: it is the whole state.
+start. Back up the database as you would any other: it is the whole state.
 
-**Upkeep.** Ended invocations stay until you remove them: run
-`vsrt purge --older-than 30` on a schedule. It works in batches and keeps
-entity state, workflow promises and the audit trail.
-
-**Deploying.** Stop a worker with `SIGTERM`: it hands its work back at once
-and another worker carries on. Read
+**Deploying.** [docs/deploy.md](docs/deploy.md) covers the container image,
+the Helm chart (API and worker Deployments, probes, disruption budgets,
+ingress), autoscaling workers on the number of invocations waiting (KEDA on
+`due`), stopping pods, and the upgrade path release by release. Read
 [Changing code that is in flight](#changing-code-that-is-in-flight) before a
 release that changes a handler.
+
+## Other languages
+
+[`sdk/typescript`](sdk/typescript/README.md) is a TypeScript SDK with no
+dependencies. Its `Worker` runs handlers written in TypeScript: it takes work
+from `vsrt serve`, replays each invocation's journal and writes every new step
+back, so a TypeScript handler is durable in the same way as a Python one.
+
+```ts
+import { Worker } from "vs-agent-runtime";
+
+const worker = new Worker({ url: "https://runs.example.com", token: process.env.VSRT_TOKEN });
+worker.service("orders").handler("place", async (ctx, order) => {
+  const receipt = await ctx.step("charge", () => charge(order));
+  const stock = await ctx.call("inventory", "reserve", order);      // a handler written in Python
+  const approval = await ctx.waitSignal("approved", { timeout: 7 * 24 * 3600 });
+  await ctx.sleep(60);
+  return { receipt, stock, by: approval.by };
+});
+await worker.start();
+```
+
+It has steps with retries and `atMostOnce`, sleep, signals, call and send,
+entity state, streaming, cancellation with clean-up, and pause. It does not
+have workflows and promises, callbacks, `wait_any`/`wait_all`, parallel steps
+or handler versions side by side; see its README. It is not on npm yet: build
+it from this repository. The worker protocol is four HTTP calls
+(`/v1/worker/...`), so another language can follow the same pattern.
 
 ## Scale
 
@@ -465,7 +726,7 @@ exactly once.
 
 | Database | Run | Result |
 |---|---|---|
-| PostgreSQL 17 in a container limited to 384 MB, on a laptop | 20,000 invocations, 40,000 steps, 4 worker processes | 20.7 s: about 960 invocations and 1,900 steps a second. None wrong, none run twice. |
+| PostgreSQL 17 in a container limited to 384 MB, on a laptop | 20,000 invocations, 40,000 steps, 4 worker processes | 23.9 s: about 840 invocations and 1,700 steps a second. None wrong, none run twice. |
 | SQLite, same laptop | 4,000 invocations, 8,000 steps, 2 worker processes | 2.7 s: about 1,480 invocations and 2,950 steps a second. None wrong, none run twice. |
 
 These are one run each on a developer's machine, not a server: run the script
@@ -482,21 +743,31 @@ not across regions.
 
 ## What is not built
 
-- **Handlers in other languages.** Handlers are Python. Other languages can
-  start, signal and control invocations over HTTP, but cannot define them.
-- **Event sources.** Nothing reads from Kafka or other queues; start
-  invocations with `submit` or the HTTP API from your own consumer.
 - **Single sign-on.** Access is by token and role. There is no OIDC or SAML
   sign-in for the console; put it behind your own proxy if you need one.
-- **Separation between tenants.** Limits can be set by tenant, but all
-  invocations share one set of tables and a token sees all of them. Run one
-  database for each tenant that must be kept apart.
-- **Encryption of what is stored.** Inputs, results and state are stored as
-  written. Use the database's own encryption, and do not put secrets in them.
+- **Hard separation between tenants.** Namespaces keep teams apart in the API,
+  the console and the workers, but they share one database, and code with the
+  database address can read every namespace. Run a deployment for each tenant
+  that must be isolated.
+- **Search inside encrypted values.** With encryption on, the database cannot
+  filter by what is inside an input or a result. Keys, names and statuses stay
+  searchable.
+- **Other languages beyond TypeScript**, and the parts of the Python context
+  the TypeScript SDK leaves out (listed above).
+- **Token-by-token streaming in every adapter.** Claude and OpenAI Chat
+  stream; OpenAI Responses, Bedrock and Gemini emit each turn whole.
+- **Durable tools inside a Claude Agent SDK query.** Its loop runs in another
+  program, so a whole query is one step; see [docs/frameworks.md](docs/frameworks.md).
 - **Its own storage, sharding or more than one region.** One database holds
   everything; see [Scale](#scale).
-- **Framework-specific adapters.** There are adapters for model providers, not
-  for agent frameworks; those use `durable_step` as shown above.
+- **A published package.** The PyPI package and the container image are built
+  and checked in CI; publishing them needs the repository owner's accounts
+  (see [Releasing](CONTRIBUTING.md#releasing)). The TypeScript SDK is not on npm.
+
+Not exercised against the real thing: SQS, Kafka and AWS KMS were tested with
+stand-in clients, the chart was rendered and validated but not installed on a
+cluster, and the model adapters and framework recipes were run against local
+stand-ins, not the providers.
 
 Things to know: workers compare times using their own clocks, so keep clocks
 in sync; values that cross a step, a call or a signal must be JSON data;
@@ -513,9 +784,14 @@ VSRT_TEST_POSTGRES_URL=postgresql://... pytest            # SQLite and PostgreSQ
 
 The suite covers each feature on both databases, including a worker process
 killed with `SIGKILL` in the middle of a step, four workers sharing one
-store, a new deployment beside in-flight invocations, and an upgrade of
-tables made by an earlier version. The console was checked by driving it in a
-headless browser, which is not part of the suite. The model adapters are tested by driving the providers' real SDKs
+store, a new deployment beside in-flight invocations, an upgrade of tables
+made by an earlier version, a schedule fired once with three workers racing
+for it, a worker stopped with `SIGTERM`, and a TypeScript worker killed in the
+middle of an invocation and replaced. Parts of it skip when something is
+missing: the TypeScript test needs Node 22.18 or newer, the tracing test the
+OpenTelemetry SDK, the adapter and framework tests their packages. The console
+was checked by driving it in a headless browser, which is not part of the
+suite. The model adapters are tested by driving the providers' real SDKs
 against a local stand-in server; they have not been run against the providers
 themselves.
 
