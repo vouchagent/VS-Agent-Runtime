@@ -16,7 +16,7 @@ import pytest
 
 from vsruntime import InvocationFailed, NO_RETRY, RetryPolicy, RuntimeFault, TerminalError, durable_step
 
-from conftest import run, worker
+from conftest import run, until, worker
 
 SLOW_RETRY = RetryPolicy(max_attempts=3, initial_delay=0.2, jitter=0)      # longer than the worker waits inline
 QUESTION = "What does Acme owe?"
@@ -91,6 +91,36 @@ def _failed_step_ends_the_run(rt, ask, calls):
     assert calls == {"model": 1, "tool": 1}     # the model was not asked what to do about it
 
 
+async def _think(calls):
+    """Let a test cancel the invocation while the model is being asked."""
+    if calls.get("gate") is not None:
+        calls["gate"].set()
+        await asyncio.sleep(0.3)
+
+
+def _cancel_is_not_absorbed(rt, make):
+    """The cancellation is raised by the tool call. The framework, left as it comes, tells its
+    model about it and asks again; the invocation must still end as cancelled."""
+    calls = {"model": 0, "tool": 0}
+    svc = rt.service("agents")
+    ask = make(calls)
+
+    @svc.handler()
+    async def h(ctx, question):
+        return await ask(question)
+
+    async def main():
+        calls["gate"] = asyncio.Event()
+        async with worker(rt):
+            i = await rt.submit(h, QUESTION)
+            await asyncio.wait_for(calls["gate"].wait(), 10)
+            await rt.cancel(i)
+            await until(rt, i, "cancelled")
+            assert [(e["name"], e["status"]) for e in await rt.journal(i)] == [("model", "done"), ("overdue_invoices", "cancelled")]
+    run(main())
+    assert calls["tool"] == 0 and calls["model"] == 1       # the tool did not run and the model was not asked again
+
+
 # ------------------------------------------------------------------ LangGraph
 
 def _langgraph_agent(calls, tool_retry=None, fail=""):
@@ -154,7 +184,7 @@ def test_langgraph_failed_tool_step_ends_the_run(rt):
 
 # ----------------------------------------------------------- OpenAI Agents SDK
 
-def _openai_agent(calls, tool_retry=None, fail=""):
+def _openai_agent(calls, tool_retry=None, fail="", guard=True):
     pytest.importorskip("agents")
     from agents import Agent, ModelResponse, Runner, UserError, function_tool, set_tracing_disabled
     from agents.items import TResponseOutputItem
@@ -177,7 +207,11 @@ def _openai_agent(calls, tool_retry=None, fail=""):
     class DurableModel(Model):
         def __init__(self, inner):
             self.inner = inner
-            self._step = durable_step(inner.get_response, name="model", encode=encode, decode=decode)
+
+            async def ask_model(*args, **kwargs):
+                await _think(calls)
+                return await inner.get_response(*args, **kwargs)
+            self._step = durable_step(ask_model, name="model", encode=encode, decode=decode)
 
         async def get_response(self, *args, **kwargs):
             return await self._step(*args, **kwargs)
@@ -190,11 +224,16 @@ def _openai_agent(calls, tool_retry=None, fail=""):
         [assistant_message(ANSWER)],
     ])
 
-    @function_tool(failure_error_function=None)
-    @durable_step(retry=tool_retry)
+    @durable_step(retry=tool_retry, name="overdue_invoices")
+    async def count(customer: str) -> int:
+        return _tool_body(calls, fail)
+
+    # With the guard, a tool's error ends the run. Without it the SDK is left as it comes:
+    # it turns the error into a message for the model.
+    @function_tool(**({"failure_error_function": None} if guard else {}))
     async def overdue_invoices(customer: str) -> int:
         """Count a customer's overdue invoices."""
-        return _tool_body(calls, fail)
+        return await count(customer)
 
     agent = Agent(name="collections", instructions="Answer from the tools.", model=DurableModel(scripted),
                   tools=[overdue_invoices])
@@ -203,7 +242,7 @@ def _openai_agent(calls, tool_retry=None, fail=""):
         try:
             result = await Runner.run(agent, question)
         except UserError as exc:                # the SDK wraps what a tool raised
-            if isinstance(exc.__cause__, RuntimeFault):
+            if guard and isinstance(exc.__cause__, RuntimeFault):
                 raise exc.__cause__ from None
             raise
         finally:
@@ -230,9 +269,13 @@ def test_openai_agents_failed_tool_step_ends_the_run(rt):
     _failed_step_ends_the_run(rt, _openai_agent(calls, fail="for good"), calls)
 
 
+def test_openai_agents_cannot_absorb_a_cancellation(rt):
+    _cancel_is_not_absorbed(rt, lambda calls: _openai_agent(calls, guard=False))
+
+
 # -------------------------------------------------- Microsoft Agent Framework
 
-def _maf_agent(calls, tool_retry=None, fail=""):
+def _maf_agent(calls, tool_retry=None, fail="", guard=True):
     pytest.importorskip("agent_framework")
     from agent_framework import (Agent, BaseChatClient, ChatMiddlewareLayer, ChatResponse, Content,
                                  FunctionInvocationLayer, Message, MiddlewareFailure, chat_middleware,
@@ -266,6 +309,7 @@ def _maf_agent(calls, tool_retry=None, fail=""):
     class ScriptedClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
         async def _inner_get_response(self, *, messages, stream, options, **kwargs):
             calls["model"] += 1
+            await _think(calls)
             results = [c for m in messages for c in m.contents if c.type == "function_result"]
             if results:
                 assert str(results[0].result) == "3"
@@ -274,13 +318,13 @@ def _maf_agent(calls, tool_retry=None, fail=""):
             return ChatResponse(messages=[Message(role="assistant", contents=[call])])
 
     agent = Agent(client=ScriptedClient(), name="collections", instructions="Answer from the tools.",
-                  tools=[overdue_invoices], middleware=[durable_model, stop_on_runtime_errors])
+                  tools=[overdue_invoices], middleware=[durable_model, stop_on_runtime_errors] if guard else [durable_model])
 
     async def ask(question):
         try:
             return (await agent.run(question)).text
         except MiddlewareFailure as exc:
-            if isinstance(exc.__cause__, RuntimeFault):
+            if guard and isinstance(exc.__cause__, RuntimeFault):
                 raise exc.__cause__ from None
             raise
     return ask
@@ -301,10 +345,14 @@ def test_microsoft_agent_framework_failed_tool_step_ends_the_run(rt):
     _failed_step_ends_the_run(rt, _maf_agent(calls, fail="for good"), calls)
 
 
+def test_microsoft_agent_framework_cannot_absorb_a_cancellation(rt):
+    _cancel_is_not_absorbed(rt, lambda calls: _maf_agent(calls, guard=False))
+
+
 # ------------------------------------------------------------ Claude Agent SDK
 
 def _claude_agent(calls, fail_first=False):
-    """The whole query is one step. A scripted transport stands in for the
+    """The whole query is one step, and each tool call inside it is remembered. A scripted transport stands in for the
     Claude Code program, so the SDK's own control protocol and its in-process
     tool call are exercised, with no key and no network."""
     pytest.importorskip("claude_agent_sdk")
@@ -351,7 +399,7 @@ def _claude_agent(calls, fail_first=False):
                                      "total_cost_usd": 0.0, "result": f"Acme has {count} overdue invoices."})
 
     @tool("overdue_invoices", "Count a customer's overdue invoices", {"customer": str})
-    @durable_step                               # inside the query's step this does nothing: the tool just runs
+    @durable_step                               # inside the query's step: remembered, so a second try does not repeat it
     async def overdue_invoices(args):
         calls["tool"] += 1
         return {"content": [{"type": "text", "text": "3"}]}
@@ -396,8 +444,8 @@ def test_claude_agent_sdk_whole_query_runs_once(rt):
     assert calls == {"query": 1, "tool": 1, "send": 1}
 
 
-def test_claude_agent_sdk_a_retried_query_runs_its_tools_again(rt):
-    """What is not durable: tools called inside the query are part of its step."""
+def test_claude_agent_sdk_a_retried_query_does_not_run_its_tools_again(rt):
+    """The loop runs in another program and starts over, but a tool it already called returns what it returned."""
     calls = {"query": 0, "tool": 0}
     run_query = _claude_agent(calls, fail_first=True)
     svc = rt.service("agents")
@@ -410,4 +458,4 @@ def test_claude_agent_sdk_a_retried_query_runs_its_tools_again(rt):
         async with worker(rt):
             assert await rt.call(h, QUESTION, timeout=30) == ANSWER
     run(main())
-    assert calls == {"query": 2, "tool": 2}
+    assert calls == {"query": 2, "tool": 1}

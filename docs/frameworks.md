@@ -49,12 +49,23 @@ and the journal would no longer match.
   whose process dies before its result is recorded runs again. So does a tool
   the framework cancels part way through. OpenAI Agents SDK and Microsoft
   Agent Framework cancel the other tools of a turn when one of them fails.
-- **A step that fails for good must end the run.** OpenAI Agents SDK and
-  Microsoft Agent Framework turn a tool's exception into a message for the
-  model and carry on. That would hide a failed step and, worse, a cancellation
-  (`Cancelled` is raised at the next step, which may be a tool). The recipes
-  turn this off for the runtime's errors. If you want the model to hear about
-  a failure, catch it inside the tool and return it as the result.
+- **A cancellation cannot be absorbed.** OpenAI Agents SDK and Microsoft
+  Agent Framework turn a tool's exception into a message for the model and
+  carry on. `Cancelled` is raised at the next step, which may be a tool, so
+  the framework would tell its model about it and ask again. The runtime
+  does not allow that: once a decorated function has raised `Cancelled` (or
+  a lost lease, or a journal mismatch) into code that swallowed it, the next
+  decorated call raises it again, no further model call is made, and the
+  worker ends the invocation by it whatever the framework returned. Tests
+  check this on both frameworks left as they come, with no guard. To undo
+  work after a cancellation, catch `Cancelled` around the framework's run,
+  or look at `ctx.cancelled` when the framework gave you an error of its own.
+- **Decide whether a failed step ends the run.** The same two frameworks
+  also turn a step that failed for good (`StepFailed`, `TerminalError`) into
+  a message for the model. That is a choice, not a fault: the model may be
+  able to do something about it. The recipes turn it off so that a failed
+  step ends the run; remove the guard if you want the model to hear about
+  failures.
 - **Streaming is not journaled.** The recipes cover the plain run
   (`ainvoke`, `Runner.run`, `agent.run`). The streaming variants were not
   tested.
@@ -253,10 +264,11 @@ There is no model function to wrap. So the step is the whole query.
 
 ```python
 from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, create_sdk_mcp_server, query, tool
-from vsruntime import NO_RETRY
+from vsruntime import NO_RETRY, durable_step
 
 @tool("overdue_invoices", "Count a customer's overdue invoices", {"customer": str})
-async def overdue_invoices(args):                 # read-only: it may run again
+@durable_step                                     # remembered inside the query's step
+async def overdue_invoices(args):
     return {"content": [{"type": "text", "text": "3"}]}
 
 async def run_query(prompt: str) -> dict:
@@ -281,16 +293,23 @@ async def chase(ctx, question):
 - Durable: the query as a whole. Once it has returned, its answer is in the
   journal and it is never run again. Waits, approvals and later steps around
   it are durable as usual.
-- Not durable: anything inside the query. If the process dies while the query
-  is running, or the step is tried again, the query starts from the beginning
-  with a new session, and the in-process tools it calls run again. A test
-  shows this on purpose.
-- So keep in-process tools read-only or safe to repeat. Do an action that
-  must happen once as its own step in the handler after the query, as
-  `send reminder` is above. Have the query return what to do, not do it.
-- A tool decorated with `durable_step` is not journaled here. It is called
-  while the query's step is running, and inside a step the decorator runs the
-  function as it is.
+- Durable inside the query: your in-process tools, when decorated with
+  `durable_step`. Each call is remembered in the query's step under the
+  tool's name and arguments. If the process dies while the query is running,
+  or the step is tried again, the query starts from the beginning with a new
+  session, and a tool that already ran with the same arguments gives back
+  what it gave before without acting again. A test checks this: the query
+  runs twice, the tool once. `at_most_once=True` works here too: a tool whose
+  outcome is unknown pauses the invocation for a person to decide.
+- Not durable: the model calls, which happen in the other program. A query
+  that is tried again asks the model again, and the model may choose
+  differently. A tool call with different arguments is a new call and runs.
+  The tools built into Claude Code (shell, file edits) run in that program
+  and are not remembered either; do not allow them for actions that must
+  happen once.
+- For an action whose arguments the model writes freely (the text of an
+  email), prefer a step in the handler after the query, as `send reminder`
+  is above: have the query return what to do.
 - `retry=NO_RETRY` is a choice: a query costs money, and a failed one is then
   not started again without the handler deciding. Leave it out to use the
   worker's retry policy.
@@ -318,17 +337,22 @@ check three things, on real installed packages with a scripted model:
 3. The tool raises `TerminalError`. The invocation fails with that error
    after one run, and the model is not called again.
 
+For OpenAI Agents SDK and Microsoft Agent Framework the tests also cancel an
+invocation while the model is being asked, with every guard removed: the
+tool does not run, the model is not asked again, and the invocation ends as
+cancelled.
+
 For the Claude Agent SDK the tests check that the whole query and its tool
-run once across a replay, and that a query step that is tried again runs its
-tool again.
+run once across a replay, and that when the query step is tried again the
+query runs twice and its tool once.
 
 Checked by hand and not in the tests: two tool calls in one turn replay in
 order in all three loop frameworks; a cancellation that arrives during a
 model call ends the invocation as cancelled; a model call that fails is
 retried through the Microsoft Agent Framework middleware.
 
-Not checked at all: any real model or provider, streaming, PostgreSQL (the
-tests run on it when `VSRT_TEST_POSTGRES_URL` is set, and it was not set), a
+Not checked at all: any real model or provider, the frameworks' own streaming
+runs, a
 process killed in the middle of a framework's run, and other versions of
 these packages. The four frameworks change often. Pin the versions above or
 run the tests after an upgrade.

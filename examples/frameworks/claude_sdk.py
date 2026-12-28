@@ -5,10 +5,13 @@
     python examples/frameworks/claude_sdk.py --live     # the real thing
 
 The SDK does not call the model itself. It starts the Claude Code program and
-that program runs the loop: model calls and tool calls happen inside it, in a
-session that cannot be replayed call by call. So the honest boundary is the
-whole query. In-process tools are called while that step is running, so they
-are part of it and are not journaled one by one.
+that program runs the loop: model calls happen inside it, in a session that
+cannot be replayed call by call. So the step is the whole query.
+
+Your in-process tools are called while that step is running. Decorate them
+with durable_step and each call is remembered inside the step: if the query
+is tried again, a tool that already ran with the same arguments returns what
+it returned before instead of acting again.
 
 Without --live, ScriptedCLI below stands in for the program, so the example
 needs no key and no network. It speaks the SDK's control protocol and makes
@@ -23,12 +26,13 @@ import tempfile
 
 from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, Transport, create_sdk_mcp_server, query, tool
 
-from vsruntime import NO_RETRY, Runtime
+from vsruntime import NO_RETRY, Runtime, durable_step
 
 
 @tool("overdue_invoices", "Count a customer's overdue invoices", {"customer": str})
+@durable_step                        # remembered inside the query's step: a second try does not call it again
 async def overdue_invoices(args: dict) -> dict:
-    print("  tool called")           # read-only: it may run again if the step is tried again
+    print("  tool called")
     return {"content": [{"type": "text", "text": "3"}]}
 
 
