@@ -8,3 +8,6 @@ dist/
 *.db-wal
 *.db-shm
 .env
+node_modules/
+sdk/typescript/dist/
+package-lock.json

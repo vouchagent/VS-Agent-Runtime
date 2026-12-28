@@ -28,7 +28,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # The TypeScript SDK's worker is tested against this server; Node runs the .ts files directly.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - run: pip install -e ".[dev]"
       # The provider SDKs are needed only by the adapter tests, which skip without them.
       - run: pip install anthropic openai google-genai boto3
       - run: pytest -q
+
+  typescript:
+    name: typescript sdk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+
+  frameworks:
+    name: agent framework recipes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      # Pinned to the versions the recipes in docs/frameworks.md were checked with.
+      - run: pip install "langgraph==1.3.6" "openai-agents==0.30.0" "agent-framework==1.29.0" "claude-agent-sdk==0.2.205"
+      - run: pytest -q tests/test_frameworks.py

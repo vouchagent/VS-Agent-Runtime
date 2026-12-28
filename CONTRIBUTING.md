@@ -40,6 +40,33 @@ Keep each one to a single purpose. Describe what it changes and how you
 checked it. By contributing you agree that your work is licensed under the
 Apache License 2.0.
 
+## Releasing
+
+1. Set the version in `pyproject.toml`, `src/vsruntime/__init__.py`,
+   `sdk/typescript/package.json` and the chart's `Chart.yaml`, and add the
+   release to `CHANGELOG.md`.
+2. Check the package: `python -m build && twine check dist/*`.
+3. Tag `vX.Y.Z` and publish a GitHub release for the tag.
+
+The tag makes `.github/workflows/image.yml` push the container image to
+`ghcr.io/vouchagent/vs-agent-runtime`. The release makes
+`.github/workflows/publish.yml` build and check the Python package.
+
+**Uploading to PyPI** is switched off until it is set up once, by an owner of
+the repository:
+
+1. On pypi.org, add a *trusted publisher* for the project `vs-agent-runtime`
+   (for a project that does not exist yet: Account, Publishing, "Add a new
+   pending publisher"): owner `vouchagent`, repository `VS-Agent-Runtime`,
+   workflow `publish.yml`, environment `pypi`.
+2. In the repository, create an environment named `pypi` (Settings,
+   Environments) and a repository variable `PYPI_PUBLISH` with the value
+   `true` (Settings, Secrets and variables, Actions, Variables).
+
+After that every published release is uploaded, with no token stored
+anywhere. To upload one by hand instead: `twine upload dist/*` with a PyPI
+API token.
+
 ## Security
 
 Do not open a public issue for a vulnerability. See [SECURITY.md](SECURITY.md).

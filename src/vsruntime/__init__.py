@@ -9,14 +9,14 @@ from .durable import durable_step
 from .errors import (Cancelled, Conflict, InvocationFailed, LeaseLost, NonDeterminismError, NotFound,
                      OutcomeUnknown, Rejected, RuntimeFault, StepFailed, TerminalError, WaitTimeout)
 from .retry import NO_RETRY, RetryPolicy
-from .runtime import Runtime
+from .runtime import Runtime, acting_as
 from .store import open_store
 from .worker import Worker
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
-    "Runtime", "Worker", "Context", "current_context", "durable_step", "DurableFuture", "Handle", "Callback", "RetryPolicy", "NO_RETRY",
+    "Runtime", "acting_as", "Worker", "Context", "current_context", "durable_step", "DurableFuture", "Handle", "Callback", "RetryPolicy", "NO_RETRY",
     "open_store", "RuntimeFault", "TerminalError", "StepFailed", "InvocationFailed", "Cancelled",
     "WaitTimeout", "Rejected", "OutcomeUnknown", "NonDeterminismError", "LeaseLost", "NotFound", "Conflict",
     "__version__",
