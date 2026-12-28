@@ -343,3 +343,7 @@ killed with `SIGKILL` in the middle of a step and four workers sharing one
 store. The model adapters are tested by driving the providers' real SDKs
 against a local stand-in server; they have not been run against the providers
 themselves.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE).
