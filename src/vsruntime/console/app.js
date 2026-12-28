@@ -6,6 +6,9 @@
   var app = document.getElementById('app');
   var token = sessionStorage.getItem('vsrt_token') || '';
   var handlers = [];
+  var me = { name: '', role: 'admin' };
+  var RANK = { viewer: 1, operator: 2, admin: 3 };
+  function can(role) { return RANK[me.role] >= RANK[role]; }
   var poll = null;
   var REFRESH_MS = 2500;
   var PAGE = 50;
@@ -152,18 +155,21 @@
 
   // ---------------------------------------------------------------- shell
 
-  var NAV = [['', 'Overview'], ['invocations', 'Invocations'], ['start', 'Start one'], ['state', 'State'], ['limits', 'Limits']];
+  var NAV = [['', 'Overview'], ['invocations', 'Invocations'], ['start', 'Start one'], ['state', 'State'], ['limits', 'Limits'], ['audit', 'Audit trail']];
 
   function shell(active) {
     var main = h('main', { class: 'main' });
     clear(app).appendChild(h('div', { class: 'shell' },
       h('nav', { class: 'side', 'aria-label': 'Sections' },
         h('div', { class: 'brand' }, 'VS Agent Runtime', h('small', { text: 'console' })),
-        NAV.map(function (n) {
+        NAV.filter(function (n) {
+          return (n[0] !== 'audit' || can('admin')) && (n[0] !== 'start' || can('operator'));
+        }).map(function (n) {
           return h('a', { class: 'nav' + (n[0] === active ? ' on' : ''), href: '#/' + n[0], text: n[1],
             'aria-current': n[0] === active ? 'page' : null });
         }),
-        h('div', { class: 'foot' }, token ? h('button', { type: 'button', text: 'Sign out', onclick: function () {
+        h('div', { class: 'foot' }, token ? h('div', { style: 'margin-bottom:8px', text: me.name + ' (' + me.role + ')' }) : null,
+          token ? h('button', { type: 'button', text: 'Sign out', onclick: function () {
           token = ''; sessionStorage.removeItem('vsrt_token'); showLogin('');
         } }) : 'No sign-in is set on this server.')),
       main));
@@ -220,10 +226,11 @@
       tiles,
       h('div', { class: 'panel' }, h('h2', { text: 'Needs a person' }), attention),
       h('div', { class: 'cols' },
-        h('div', { class: 'panel' }, h('h2', { text: 'Handlers' }), table(['Handler', 'Kind', 'Key'],
+        h('div', { class: 'panel' }, h('h2', { text: 'Handlers' }), table(['Handler', 'Kind', 'Key', 'Version'],
           handlers.map(function (x) {
             return h('tr', {}, h('td', { class: 'mono', text: x.service + '.' + x.handler }), h('td', { text: x.kind }),
-              h('td', { text: x.needs_key ? (x.one_at_a_time_per_key ? 'one at a time' : 'shared') : '-' }));
+              h('td', { text: x.needs_key ? (x.one_at_a_time_per_key ? 'one at a time' : 'shared') : '-' }),
+              h('td', { text: x.versions.length > 1 ? x.version + ' (also ' + x.versions.filter(function (v) { return v !== x.version; }).join(', ') + ')' : x.version }));
           }), 'No handlers are registered in this server.')),
         h('div', { class: 'panel' }, h('h2', { text: 'Limits' }), limits))
     ]);
@@ -394,7 +401,13 @@
         add(title, [h('h1', {}, target(inv)), h('div', { class: 'row' }, chip(inv.status), h('span', { class: 'mono muted', text: inv.id }))]);
 
         clear(actions);
-        if (!ended) {
+        if (ended && can('operator') && inv.handler !== 'run') {
+          actions.appendChild(h('button', { type: 'button', text: 'Start again as new', onclick: function () {
+            api('POST', base + '/restart').then(function (r) { location.hash = '#/invocations/' + seg(r.invocation.id); })
+              .catch(function (e) { say.say('bad', e.message); });
+          } }));
+        }
+        if (!ended && can('operator')) {
           if (inv.status === 'paused') actions.appendChild(h('button', { type: 'button', class: 'primary', text: 'Resume',
             onclick: function () { act('resume', undefined, 'Resumed.'); } }));
           else actions.appendChild(h('button', { type: 'button', text: 'Pause',
@@ -402,7 +415,7 @@
           actions.appendChild(twice('Cancel', 'Cancel it? Its handler may undo its work.', function () { act('cancel', undefined, 'Cancel asked for.'); }));
           actions.appendChild(twice('Kill', 'Kill it now, with no clean-up?', function () { act('kill', undefined, 'Killed.'); }));
         }
-        signalForm.hidden = ended;
+        signalForm.hidden = ended || !can('operator');
 
         var waits = entries.filter(function (e) { return e.status === 'pending'; });
         clear(facts).appendChild(h('dl', { class: 'kv' },
@@ -414,11 +427,12 @@
           ended ? [h('dt', { text: 'Ended' }), h('dd', {}, when(inv.completed_at))] : null,
           inv.status === 'ready' && inv.next_run_at * 1000 > Date.now() ? [h('dt', { text: 'Runs next' }), h('dd', {}, when(inv.next_run_at))] : null,
           h('dt', { text: 'Tries' }), h('dd', { text: (inv.attempt || 0) + 1 }),
+          inv.handler_version ? [h('dt', { text: 'Handler version' }), h('dd', { text: inv.handler_version })] : null,
           inv.parent_id ? [h('dt', { text: 'Called by' }), h('dd', {}, invLink(inv.parent_id))] : null,
           inv.idempotency_key ? [h('dt', { text: 'Idempotency key' }), h('dd', { class: 'mono', text: inv.idempotency_key })] : null,
           inv.limits && inv.limits.length ? [h('dt', { text: 'Limits it runs under' }), h('dd', { class: 'mono', text: inv.limits.join(', ') })] : null));
 
-        var unknown = inv.status === 'paused' ? entries.filter(function (e) {
+        var unknown = inv.status === 'paused' && can('operator') ? entries.filter(function (e) {
           return e.kind === 'step' && e.status === 'pending' && e.data && e.data.started;
         }) : [];
         var keyNow = unknown.map(function (e) { return e.idx; }).join(',');
@@ -553,7 +567,7 @@
     var secs = h('input', { type: 'number', min: '0', step: 'any', placeholder: '60' });
     function load() {
       return api('GET', 'v1/limits').then(function (r) {
-        clear(list).appendChild(limitTable(r.limits, function (s) {
+        clear(list).appendChild(limitTable(r.limits, !can('admin') ? null : function (s) {
           api('DELETE', 'v1/limits/' + seg(s)).then(function () { say.say('ok', 'Limit removed.'); load(); })
             .catch(function (e) { say.say('bad', e.message); });
         }));
@@ -563,7 +577,7 @@
       h('div', { class: 'muted', text: 'How many invocations may run at once, or start per period, under a scope. ' +
         'An invocation names its scopes when it starts. "tenant:*" covers every scope beginning "tenant:" that has no limit of its own.' }))),
       say, h('div', { class: 'panel' }, list),
-      h('form', { class: 'panel', onsubmit: function (e) {
+      !can('admin') ? null : h('form', { class: 'panel', onsubmit: function (e) {
         e.preventDefault();
         var body = {};
         if (most.value !== '') body.max_concurrent = parseInt(most.value, 10);
@@ -576,6 +590,25 @@
           field('At most this many starts', count), field('in this many seconds', secs)),
         h('button', { class: 'primary', type: 'submit', text: 'Save' }))]);
     every(load);
+  }
+
+  // ---------------------------------------------------------------- audit
+
+  function audit(main, params) {
+    var list = h('div', {});
+    add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Audit trail' }),
+      h('div', { class: 'muted', text: 'Every change made through the API, with the name of the token that made it.' +
+        (params.target ? ' Showing only ' + params.target + '.' : '') }))),
+      h('div', { class: 'panel' }, list)]);
+    every(function () {
+      return api('GET', 'v1/audit' + query({ target: params.target, limit: 200 })).then(function (r) {
+        clear(list).appendChild(table(['When', 'Who', 'Role', 'What', 'On'], r.entries.map(function (e) {
+          var isInv = e.target && /^[0-9a-f]{32}$|^wf-/.test(e.target);
+          return h('tr', {}, h('td', {}, when(e.at)), h('td', { text: e.actor }), h('td', { text: e.role || '' }),
+            h('td', { text: e.action }), h('td', {}, isInv ? invLink(e.target) : h('span', { class: 'mono', text: e.target || '' })));
+        }), 'Nothing has been changed through the API yet.'));
+      });
+    });
   }
 
   // --------------------------------------------------------------- router
@@ -597,13 +630,15 @@
     else if (section === 'start') startOne(main);
     else if (section === 'state') state(main, params);
     else if (section === 'limits') limitsView(main);
+    else if (section === 'audit' && can('admin')) audit(main, params);
     else overview(main);
     window.scrollTo(0, 0);
   }
 
   function start() {
-    api('GET', 'v1/handlers').then(function (r) {
-      handlers = r.handlers;
+    Promise.all([api('GET', 'v1/handlers'), api('GET', 'v1/whoami')]).then(function (r) {
+      handlers = r[0].handlers;
+      me = r[1];
       route();
     }).catch(function (e) {
       if (e.message !== 'sign in needed') clear(app).appendChild(h('div', { class: 'panel login' },

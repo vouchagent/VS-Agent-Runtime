@@ -73,14 +73,23 @@ def _serve(args) -> None:
         raise SystemExit("the HTTP API needs: pip install 'vs-agent-runtime[http]'")
     rt = _load(args.app)
     token = args.token or os.environ.get("VSRT_API_TOKEN")
-    if not token:
+    tokens_file = args.tokens_file or os.environ.get("VSRT_API_TOKENS_FILE")
+    access = None
+    if tokens_file:
+        from .http import Access
+        try:
+            access = Access.from_file(tokens_file)
+        except (OSError, ValueError, KeyError) as exc:
+            raise SystemExit(f"could not read the tokens file: {exc}")
+    elif not token:
         if not args.no_auth:
-            raise SystemExit("set a token with --token or VSRT_API_TOKEN (or --no-auth for a local experiment)")
+            raise SystemExit("set a token with --token or VSRT_API_TOKEN, or name a --tokens-file "
+                             "(or --no-auth for a local experiment)")
         if not _is_loopback(args.host):
             raise SystemExit("--no-auth is only allowed on this machine's own address (127.0.0.1)")
     worker = rt.worker(concurrency=args.concurrency) if args.worker else None
     print(f"console: http://{args.host}:{args.port}/", flush=True)
-    uvicorn.run(create_app(rt, token=token or None, worker=worker), host=args.host, port=args.port, log_level="info")
+    uvicorn.run(create_app(rt, token=token or None, access=access, worker=worker), host=args.host, port=args.port, log_level="info")
 
 
 async def _command(args) -> None:
@@ -124,6 +133,12 @@ async def _command(args) -> None:
         elif c == "resume":
             await rt.resume(args.id)
             print("resumed")
+        elif c == "restart":
+            print(await rt.restart(args.id))
+        elif c == "audit":
+            for e in await rt.audit_log(target=args.target, limit=args.limit):
+                at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["at"]))
+                print(f"{at}  {e['actor']:<16} {e['role'] or '':<9} {e['action']:<28} {e['target'] or ''}")
         elif c == "resolve-step":
             await rt.resolve_step(args.id, args.entry, args.action, value=_json(args.value), message=args.message or "")
             print("recorded; the invocation continues")
@@ -175,6 +190,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8080)
     s.add_argument("--token", help="secret callers must present (or VSRT_API_TOKEN)")
+    s.add_argument("--tokens-file", help="JSON file of named tokens with roles (or VSRT_API_TOKENS_FILE)")
     s.add_argument("--no-auth", action="store_true", help="no token; only allowed on 127.0.0.1")
     s.add_argument("--worker", action="store_true", help="also run handlers in this process")
     s.add_argument("--concurrency", type=int, default=20)
@@ -196,7 +212,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--limit", type=int, default=50)
     for name, help_ in (("show", "show one invocation"), ("journal", "show what an invocation has done"),
                         ("cancel", "ask an invocation to stop and undo"), ("kill", "end an invocation at once"),
-                        ("resume", "continue a paused invocation")):
+                        ("resume", "continue a paused invocation"),
+                        ("restart", "start an ended invocation again, as a new one on the current code")):
         add(name, help_).add_argument("id")
     s = add("pause", "hold an invocation where it is")
     s.add_argument("id")
@@ -212,6 +229,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--value", help="JSON result, for complete")
     s.add_argument("--message", help="reason, for fail")
     add("counts", "count invocations by status")
+    s = add("audit", "show who changed what through the HTTP API")
+    s.add_argument("--target", help="an invocation id or a limit's scope")
+    s.add_argument("--limit", type=int, default=50)
     s = add("state", "show the state of a key")
     s.add_argument("service")
     s.add_argument("key")

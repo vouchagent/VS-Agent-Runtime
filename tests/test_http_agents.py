@@ -181,3 +181,53 @@ def test_agent_turn_limit(rt):
         async with worker(rt):
             assert await rt.call(loop, timeout=10) == "max_turns"
     run(main())
+
+
+def test_roles_audit_and_metrics(rt):
+    from vsruntime.http import Access
+    svc = rt.service("s")
+
+    @svc.handler()
+    async def h(ctx, x):
+        await ctx.wait_signal("go")
+        return x
+
+    access = Access([{"name": "dash", "role": "viewer", "token": "v" * 20},
+                     {"name": "ops", "role": "operator", "token": "o" * 20},
+                     {"name": "root", "role": "admin", "sha256": __import__("hashlib").sha256(b"a" * 20).hexdigest()}])
+    with pytest.raises(ValueError):
+        Access([{"name": "weak", "role": "viewer", "token": "short"}])
+    with pytest.raises(ValueError):
+        Access([{"name": "x", "role": "owner", "token": "z" * 20}])
+
+    async def main():
+        w = worker(rt)
+        app = create_app(rt, access=access, worker=w)
+        async with w, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            def as_(t):
+                return {"Authorization": "Bearer " + t * 20}
+            assert (await c.get("/v1/counts")).status_code == 401
+            assert (await c.get("/v1/counts", headers=as_("x"))).status_code == 401
+            assert (await c.get("/v1/whoami", headers=as_("v"))).json() == {"name": "dash", "role": "viewer"}
+            refused = await c.post("/v1/invoke/s/h", json=1, headers=as_("v"))
+            assert refused.status_code == 403 and "operator" in refused.json()["error"]
+            inv = (await c.post("/v1/invoke/s/h", json=1, headers=as_("o"))).json()["id"]
+            assert (await c.put("/v1/limits/tenant:a", json={"max_concurrent": 2}, headers=as_("o"))).status_code == 403
+            assert (await c.put("/v1/limits/tenant:a", json={"max_concurrent": 2}, headers=as_("a"))).status_code == 200
+            await until(rt, inv, "suspended")
+            assert (await c.post(f"/v1/invocations/{inv}/signals/go", headers=as_("o"))).status_code == 200
+            assert (await c.post("/v1/invocations/nope/cancel", headers=as_("o"))).status_code == 404
+            await until(rt, inv, "completed")
+            again = await c.post(f"/v1/invocations/{inv}/restart", headers=as_("o"))
+            assert again.status_code == 202 and again.json()["invocation"]["id"] != inv
+            assert (await c.get("/v1/audit", headers=as_("o"))).status_code == 403
+            trail = (await c.get("/v1/audit", headers=as_("a"))).json()["entries"]
+            got = sorted((e["actor"], e["action"], e["target"]) for e in trail)
+            assert got == sorted([("ops", "start s.h", inv), ("root", "limit", "tenant:a"),
+                                  ("ops", "signal go", inv), ("ops", "restart", inv)])    # the failed and refused calls left nothing
+            text = (await c.get("/metrics", headers=as_("v"))).text
+            assert 'vsrt_invocations{status="completed"} 1' in text and 'vsrt_worker_total{what="completed"} 1' in text
+            assert (await c.get("/metrics")).status_code == 401
+            ready = await c.get("/ready")
+            assert ready.status_code == 200 and ready.json()["ok"] is True
+    run(main())
