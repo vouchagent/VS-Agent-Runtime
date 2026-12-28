@@ -1,0 +1,19 @@
+{
+  "name": "vs-agent-runtime",
+  "version": "0.2.0",
+  "description": "TypeScript SDK for VS Agent Runtime: a client for the HTTP API and a worker that runs durable handlers written in TypeScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist", "README.md"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "repository": { "type": "git", "url": "git+https://github.com/vouchagent/VS-Agent-Runtime.git", "directory": "sdk/typescript" },
+  "keywords": ["durable execution", "workflow", "agents", "llm"],
+  "devDependencies": { "typescript": "^5.8.0" }
+}
