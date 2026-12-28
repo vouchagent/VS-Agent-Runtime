@@ -507,6 +507,7 @@
     if (e.kind === 'call' || e.kind === 'attach') return ['invocation ', d.child_id ? invLink(d.child_id) : ''];
     if (e.kind === 'promise') return ['the promise ', h('b', { text: e.name })];
     if (e.kind === 'step' && d.started) return ['a decision on the step ', h('b', { text: e.name })];
+    if (e.kind === 'step' && (d.memo_started || []).length) return ['a decision on ', h('b', { text: d.memo_started.join(', ') }), ' inside the step ', h('b', { text: e.name })];
     if (e.kind === 'step') return ['another try of the step ', h('b', { text: e.name }), ' (' + (d.attempts || 0) + ' failed so far)'];
     return [e.kind + ' ' + e.name];
   }
@@ -585,12 +586,13 @@
       signalForm
     ]);
 
-    function decideForm(e) {
+    function decideForm(e, memo) {
       var value = h('textarea', { placeholder: '"sent"', rows: 2 });
       var reason = h('input', { type: 'text', placeholder: 'it did not go out', style: 'width:100%' });
-      function send(body, done) { act('steps/' + e.idx, body, done); }
-      return h('div', { class: 'panel' }, h('h2', { text: 'Decide the step "' + e.name + '"' }),
-        h('p', { text: 'This step must never happen twice. It was started, but its result was not recorded, so the ' +
+      function send(body, done) { if (memo) body.memo = memo; act('steps/' + e.idx, body, done); }
+      return h('div', { class: 'panel' }, h('h2', { text: memo ? 'Decide "' + memo + '" inside the step "' + e.name + '"'
+        : 'Decide the step "' + e.name + '"' }),
+        h('p', { text: 'This ' + (memo ? 'action' : 'step') + ' must never happen twice. It was started, but its result was not recorded, so the ' +
           'runtime cannot know whether it happened. Check the outside system, then choose.' }),
         h('div', { class: 'decide' }, field('It happened. Its result was (JSON):', value),
           h('div', { style: 'margin-top:8px' }, h('button', { type: 'button', class: 'primary', text: 'Record the result and continue',
@@ -603,7 +605,7 @@
             h('button', { type: 'button', text: 'Mark it failed (the handler can react)', onclick: function () {
               send({ action: 'fail', message: reason.value.trim() }, 'Marked as failed. The invocation continues.');
             } }),
-            twice('Run the step again', 'Run it again?', function () { send({ action: 'retry' }, 'The step will run again.'); }))));
+            twice(memo ? 'Run it again' : 'Run the step again', 'Run it again?', function () { send({ action: 'retry' }, 'It will run again.'); }))));
     }
 
     function refresh() {
@@ -650,13 +652,16 @@
           inv.limits && inv.limits.length ? [h('dt', { text: 'Limits it runs under' }), h('dd', { class: 'mono', text: inv.limits.join(', ') })] : null));
 
         var unknown = inv.status === 'paused' && can('operator') ? entries.filter(function (e) {
-          return e.kind === 'step' && e.status === 'pending' && e.data && e.data.started;
+          return e.kind === 'step' && e.status === 'pending' && e.data && (e.data.started || (e.data.memo_started || []).length);
         }) : [];
-        var keyNow = unknown.map(function (e) { return e.idx; }).join(',');
+        var keyNow = unknown.map(function (e) { return e.idx + ':' + (e.data.memo_started || []).join('|'); }).join(',');
         if (keyNow !== decideKey) {          // keep what the person is typing between refreshes
           decideKey = keyNow;
           clear(decide);
-          unknown.forEach(function (e) { decide.appendChild(decideForm(e)); });
+          unknown.forEach(function (e) {
+            if (e.data.started) decide.appendChild(decideForm(e, null));
+            else (e.data.memo_started || []).forEach(function (m) { decide.appendChild(decideForm(e, m)); });
+          });
         }
 
         clear(io);

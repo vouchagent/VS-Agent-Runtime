@@ -17,20 +17,37 @@ import asyncio
 import inspect
 import json
 import random
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
 from typing import Any, Awaitable, Callable
 
-from .errors import (Cancelled, InvocationFailed, NonDeterminismError, OutcomeUnknown, Rejected,
+from .errors import (Cancelled, InvocationFailed, LeaseLost, NonDeterminismError, OutcomeUnknown, Rejected,
                      StepFailed, TerminalError, WaitTimeout, _Pause, _Retry, _Suspend)
 from . import tracing
 from .retry import RetryPolicy
 
 
 _CURRENT: ContextVar["Context | None"] = ContextVar("vsruntime_context", default=None)
-_STEP: ContextVar[tuple | None] = ContextVar("vsruntime_step", default=None)       # (name, tries so far)
+_STEP: ContextVar[tuple | None] = ContextVar("vsruntime_step", default=None)       # (name, tries so far, entry, data)
+
+#: Errors that end or redirect an invocation. Code between a durable function
+#: and the handler (an agent framework's tool runner) must not absorb them.
+CONTROL_ERRORS = (Cancelled, NonDeterminismError, LeaseLost)
+
+
+def _being_handled(exc: BaseException) -> bool:
+    """True when ``exc`` (or another error of its kind) is the error the calling code is handling
+    right now: we were called from inside its ``except`` or ``finally`` block."""
+    seen, now = set(), sys.exc_info()[1]
+    while now is not None and id(now) not in seen:
+        if now is exc or type(now) is type(exc):
+            return True
+        seen.add(id(now))
+        now = now.__cause__ or now.__context__
+    return False
 _IN_STEP: ContextVar[bool] = ContextVar("vsruntime_in_step", default=False)
 
 
@@ -278,6 +295,12 @@ class Context:
         self._serial = asyncio.Lock()
         self._inflight: set = set()
         self._released = False       # set once this run has let go of the invocation
+        self._swallowed: BaseException | None = None      # a control error a durable function raised; see _escaped
+        self._steps: dict[int, tuple] = {}                # steps whose action is running now: entry -> (name, data)
+        self._step_fault: dict[int, BaseException] = {}   # an unknown outcome inside a running step
+        self._memo_locks: dict[tuple, asyncio.Lock] = {}
+        self._memo_counts: dict[int, dict] = {}
+        self._memo_write = asyncio.Lock()
         #: The version of the handler this invocation runs on.
         self.version: str = spec.version
         self._cancel = bool(row["cancel_requested"])
@@ -317,8 +340,29 @@ class Context:
                                "and what it does is not journaled piece by piece")
         if self._released:
             raise asyncio.CancelledError()      # a task left over from a run that has already let go
+        if self._swallowed is not None and _being_handled(self._swallowed):
+            self._swallowed = None              # the handler caught it and is acting on it
         async with self._serial:
             yield
+
+    def _escaped(self, exc: BaseException) -> None:
+        """Remember a control error raised out of a durable function.
+
+        The caller may be a framework that turns any error from a tool into a
+        message for its model and carries on. Until the handler itself is seen
+        handling the error, every later durable function raises it again, and
+        the invocation ends by it whatever the handler returns.
+        """
+        self._swallowed = exc
+
+    def _check_escaped(self) -> None:
+        exc = self._swallowed
+        if exc is None:
+            return
+        if _being_handled(exc):
+            self._swallowed = None
+            return
+        raise exc
 
     def _next(self, kind: str, name: str) -> tuple[int, dict | None]:
         idx = self._cursor
@@ -355,6 +399,12 @@ class Context:
         if e["status"] == "failed":
             raise TerminalError.from_json(e["error"])
         return e
+
+    @property
+    def cancelled(self) -> bool:
+        """True once this invocation's cancellation has been raised in the handler.
+        Steps still work after that, so the handler can undo what it did."""
+        return self._cancel_seen
 
     @property
     def replaying(self) -> bool:
@@ -403,18 +453,31 @@ class Context:
                     data["started"] = True
                     await self._put(idx, "step", name, "pending", data=data)
                 try:
-                    mark = _STEP.set((name, data.get("attempts", 0)))
+                    mark = _STEP.set((name, data.get("attempts", 0), idx, data))
+                    self._steps[idx] = (name, data)
+                    self._memo_counts.pop(idx, None)
                     try:
                         with tracing.step_span(name, idx, data.get("attempts", 0)):
-                            result = await self._invoke(fn, args, kwargs, timeout)
+                            try:
+                                result = await self._invoke(fn, args, kwargs, timeout)
+                            except Exception:
+                                if idx in self._step_fault:      # whatever the code around it made of it
+                                    raise self._step_fault[idx] from None
+                                raise
+                            if idx in self._step_fault:
+                                raise self._step_fault[idx]
                     finally:
                         _STEP.reset(mark)
+                        self._steps.pop(idx, None)
                         await self._flush()
                     value = _plain(encode(result) if encode else result, f"the result of step '{name}'")
-                except OutcomeUnknown:
-                    data["started"] = True
-                    await self._put(idx, "step", name, "pending", data=data)
-                    raise await self._unknown(name, idx) from None
+                except OutcomeUnknown as unknown:
+                    inner = getattr(self._step_fault.pop(idx, None), "memo", None)
+                    async with self._memo_write:
+                        if inner is None:
+                            data["started"] = True
+                        await self._put(idx, "step", name, "pending", data=_plain(data, "the step's record"))
+                    raise await self._unknown(name, idx, inner) from None
                 except TerminalError as exc:
                     await self._put(idx, "step", name, "failed", data=data, error=exc.to_json())
                     raise
@@ -509,6 +572,94 @@ class Context:
         if cost is not None:
             self._worker.cost += cost
 
+    # ------------------------------------------------ actions inside a step
+
+    def _current_step(self) -> tuple | None:
+        """(entry, name, data) of the step this code is running in."""
+        s = _STEP.get()
+        if s is not None and s[2] in self._steps:
+            return s[2], s[0], s[3]
+        if len(self._steps) == 1:               # called from a task that was started outside the step
+            idx, (name, data) = next(iter(self._steps.items()))
+            return idx, name, data
+        return None
+
+    def _memo_key(self, idx: int, base: str) -> str:
+        """A key for the nth use of ``base`` in this try of the step."""
+        counts = self._memo_counts.setdefault(idx, {})
+        counts[base] = counts.get(base, 0) + 1
+        return base if counts[base] == 1 else f"{base}#{counts[base]}"
+
+    async def memo(self, key: str, fn: Callable[..., Any], *args, at_most_once: bool = False,
+                   encode: Callable[[Any], Any] | None = None, decode: Callable[[Any], Any] | None = None,
+                   **kwargs) -> Any:
+        """Inside a running step: run ``fn`` once under ``key`` and remember its result.
+
+        A step is one action, and when it is tried again it starts over. Where
+        a step is long and made of parts (an agent loop that another program
+        runs, calling your tools), ``memo`` records each part as it finishes.
+        When the step runs again, a part whose key is already recorded returns
+        its result without acting.
+
+        Parts are found by key, not by position, because the code around them
+        may take a different path on the next try. A failure that is a
+        ``TerminalError`` is recorded and raised again the same way; any other
+        failure is not recorded, and the part runs again with the step.
+
+        ``at_most_once=True`` marks the part as started before it runs. If the
+        process dies before its result is recorded, the invocation pauses for a
+        person to decide (``runtime.resolve_step(..., memo=key)``).
+        """
+        step = self._current_step()
+        if step is None:
+            raise RuntimeError("ctx.memo is for code inside a running step; outside a step use ctx.step")
+        idx, name, data = step
+        key = str(key)
+        async with self._memo_locks.setdefault((idx, key), asyncio.Lock()):     # asked twice at once: act once
+            done = (data.get("memo") or {}).get(key)
+            if done is not None:
+                if done.get("error"):
+                    raise TerminalError.from_json(done["error"])
+                return decode(done["value"]) if decode else done["value"]
+            if key in (data.get("memo_started") or ()):
+                raise self._memo_fault(idx, key, f"'{key}' was started but its outcome was not recorded")
+            if at_most_once:
+                data.setdefault("memo_started", []).append(key)
+                await self._memo_put(idx, name, data)
+            record: dict
+            try:
+                result = await self._invoke(fn, args, kwargs, None)
+                record = {"value": _plain(encode(result) if encode else result, f"the result of '{key}'")}
+            except OutcomeUnknown as exc:
+                if key not in data.setdefault("memo_started", []):
+                    data["memo_started"].append(key)
+                raise self._memo_fault(idx, key, str(exc)) from None
+            except CONTROL_ERRORS:
+                raise
+            except TerminalError as exc:
+                record = {"error": exc.to_json()}
+            except Exception as exc:
+                if not at_most_once:
+                    raise                               # not recorded: it runs again when the step does
+                record = {"error": StepFailed(f"'{key}' failed: {exc!r}"[:1000]).to_json()}
+            data.setdefault("memo", {})[key] = record
+            if key in (data.get("memo_started") or ()):
+                data["memo_started"].remove(key)
+            await self._memo_put(idx, name, data)
+            if record.get("error"):
+                raise TerminalError.from_json(record["error"])
+            return decode(record["value"]) if decode else record["value"]
+
+    def _memo_fault(self, idx: int, key: str, message: str) -> OutcomeUnknown:
+        fault = OutcomeUnknown(message)
+        fault.memo = key
+        self._step_fault.setdefault(idx, fault)
+        return self._step_fault[idx]
+
+    async def _memo_put(self, idx: int, name: str, data: dict) -> None:
+        async with self._memo_write:            # one write at a time, each carrying everything recorded so far
+            await self._put(idx, "step", name, "pending", data=_plain(data, "the step's record"))
+
     async def _drain(self) -> None:
         """Wait for steps that are still running in other tasks."""
         while self._inflight:
@@ -539,9 +690,13 @@ class Context:
             await self._put(idx, "patch", name, "done")
             return True
 
-    async def _unknown(self, name: str, idx: int) -> _Pause:
-        reason = (f"step '{name}' (entry {idx}) was started but its outcome was not recorded; "
-                  f"decide with resolve_step: complete, fail or retry")
+    async def _unknown(self, name: str, idx: int, memo: str | None = None) -> _Pause:
+        if memo is None:
+            reason = (f"step '{name}' (entry {idx}) was started but its outcome was not recorded; "
+                      f"decide with resolve_step: complete, fail or retry")
+        else:
+            reason = (f"'{memo}' inside step '{name}' (entry {idx}) was started but its outcome was not recorded; "
+                      f"decide with resolve_step and memo='{memo}': complete, fail or retry")
         await self._db(self._store.pause_running, self.invocation_id, self._epoch, reason, self._now())
         return _Pause(reason, stored=True)
 

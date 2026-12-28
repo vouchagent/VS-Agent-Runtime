@@ -306,15 +306,27 @@ class Runtime:
 
     async def register_remote(self, specs: list[dict]) -> None:
         """Record handlers that a worker in another language runs, so they can be started and called by name."""
+        known = {(s["service"], s["handler"]): s for s in await self._db(self.store.remote_handlers)}
         clean = []
         for s in specs:
             if not _NAME.match(s.get("service", "")) or not _NAME.match(s.get("handler", "")):
                 raise ValueError(f"bad handler name {s.get('service')}.{s.get('handler')}")
             if s.get("kind", "service") not in ("service", "entity", "workflow"):
                 raise ValueError("kind must be service, entity or workflow")
-            if (s["service"], s["handler"]) in self._handlers:
+            where = (s["service"], s["handler"])
+            if where in self._handlers:
                 raise Conflict(f"{s['service']}.{s['handler']} is already a handler of this process")
-            clean.append({k: s.get(k) for k in ("service", "handler", "kind", "shared", "version", "limits", "retention")})
+            # A handler can be registered in several versions. New invocations start on the one
+            # registered as current; the others are kept so those already started can finish.
+            version, old = str(s.get("version") or "1"), known.get(where)
+            versions = sorted({version, *((old or {}).get("versions") or ([old["version"]] if old else []))})
+            if old is None or s.get("current", True):
+                row = {k: s.get(k) for k in ("service", "handler", "kind", "shared", "limits", "retention")}
+                row.update(version=version, versions=versions)
+            else:
+                row = {**old, "versions": versions}
+            known[where] = row
+            clean.append(row)
         await self._db(self.store.register_remote, clean, self.clock())
         await self._refresh_remote()
 
@@ -640,14 +652,16 @@ class Runtime:
         return inv_id
 
     async def resolve_step(self, invocation_id: str, entry: int, action: str, *, value: Any = None,
-                           message: str = "") -> None:
+                           message: str = "", memo: str | None = None) -> None:
         """Decide an at-most-once step whose outcome is unknown: 'complete'
-        (with ``value``), 'fail' (with ``message``) or 'retry'."""
+        (with ``value``), 'fail' (with ``message``) or 'retry'. ``memo`` names
+        one part inside the step (``ctx.memo``) when the decision is about that."""
         ns = await self._space_of(invocation_id)
         await self._db(self.store.resolve_step, invocation_id, entry, action,
-                       _plain(value, "the step value"), message, self.clock())
+                       _plain(value, "the step value"), message, self.clock(), memo)
         self._poke()
-        await self._record(f"decide step {entry}", invocation_id, namespace=ns, detail={"decision": action})
+        await self._record(f"decide step {entry}", invocation_id, namespace=ns,
+                           detail={"decision": action, **({"memo": memo} if memo else {})})
 
     async def bulk(self, action: str, *, status: str, service: str | None = None, handler: str | None = None,
                    key: str | None = None, namespace=None, limit: int = 1000, dry_run: bool = False) -> dict:

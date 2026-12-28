@@ -326,7 +326,8 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
         await own(request, request.path_params["id"])
         doc = await body(request) or {}
         await runtime.resolve_step(request.path_params["id"], int(request.path_params["entry"]),
-                                   doc.get("action", ""), value=doc.get("value"), message=doc.get("message", ""))
+                                   doc.get("action", ""), value=doc.get("value"), message=doc.get("message", ""),
+                                   memo=doc.get("memo"))
         return JSONResponse({"invocation": _view(await runtime.get(request.path_params["id"]))})
 
     async def callback(request: Request):
@@ -367,9 +368,11 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
                   "one_at_a_time_per_key": s.exclusive, "version": s.version, "retention": s.retention,
                   "runs_in": "python", "versions": sorted(runtime._versions.get((s.service, s.name), {}))}
                  for s in runtime.handlers()]
+        also = {(r["service"], r["handler"]): r.get("versions") for r in await runtime._db(store.remote_handlers)}
         remote = [{"service": s.service, "handler": s.name, "kind": s.kind, "needs_key": s.needs_key,
                    "one_at_a_time_per_key": s.exclusive, "version": s.version, "retention": s.retention,
-                   "runs_in": "another language", "versions": [s.version]} for s in runtime._remote.values()]
+                   "runs_in": "another language", "versions": also.get((s.service, s.name)) or [s.version]}
+                  for s in runtime._remote.values()]
         return JSONResponse({"handlers": local + remote})
 
     async def whoami(request: Request):
@@ -538,8 +541,30 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
             result = {"entry": await db(store.try_child, inv_id, epoch, int(d["idx"]), d.get("kind", "call"),
                                         d.get("name", ""), d["data"], now)}
         elif op == "suspend":
+            key = None
+            if d.get("promises"):
+                raw = await db(store.get, inv_id)
+                key = (raw["service"], raw["obj_key"])
             result = {"parked": await db(store.suspend, inv_id, epoch, d.get("wake_at"), now,
-                                         signals=d.get("signals") or [], children=d.get("children") or [])}
+                                         signals=d.get("signals") or [], children=d.get("children") or [],
+                                         promises=d.get("promises") or [], key=key)}
+        elif op == "try_promise":
+            result = {"entry": await db(store.try_promise, inv_id, epoch, int(d["idx"]), d["name"], now)}
+        elif op in ("promise_settle", "promise_peek"):
+            raw = await db(store.get, inv_id)
+            if raw is None or raw["obj_key"] is None:
+                raise ValueError("promises belong to a workflow key")
+            if op == "promise_settle":
+                # The resolver's name makes a second try of this same entry count as the first.
+                ok = await db(store.resolve_promise, raw["service"], raw["obj_key"], d["name"], d.get("value"),
+                              d.get("error"), now, f"{inv_id}:{int(d['idx'])}")
+                value = {"ok": ok}
+            else:
+                value = {"found": await db(store.peek_promise, raw["service"], raw["obj_key"], d["name"])}
+            entry, flags = await db(store.put_entry, inv_id, epoch, int(d["idx"]), op, d["name"], "done", now, value=value)
+            result = {"entry": entry, "flags": flags}
+        elif op == "pin":
+            await db(store.pin_version, inv_id, epoch, str(d["version"]))
         elif op == "requeue":
             await db(store.requeue, inv_id, epoch, now + float(d.get("delay", 0)), now, failed=bool(d.get("failed")),
                      error=d.get("error"))

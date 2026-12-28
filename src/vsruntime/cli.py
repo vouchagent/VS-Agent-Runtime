@@ -247,7 +247,8 @@ async def _run_command(rt: Runtime, args) -> None:
                 at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["at"]))
                 print(f"{at}  {e['actor']:<16} {e['role'] or '':<9} {e['action']:<28} {e['target'] or ''}")
         elif c == "resolve-step":
-            await rt.resolve_step(args.id, args.entry, args.action, value=_json(args.value), message=args.message or "")
+            await rt.resolve_step(args.id, args.entry, args.action, value=_json(args.value), message=args.message or "",
+                                  memo=args.memo)
             print("recorded; the invocation continues")
         elif c == "counts":
             _show(await rt.counts(every))
@@ -388,6 +389,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("action", choices=["complete", "fail", "retry"])
     s.add_argument("--value", help="JSON result, for complete")
     s.add_argument("--message", help="reason, for fail")
+    s.add_argument("--memo", help="the part inside the step the decision is about, as named in the pause reason")
     add("counts", "count invocations by status")
     s = add("audit", "show who changed what, through the HTTP API, this command or Python")
     s.add_argument("--target", help="an invocation id, a limit's scope or a schedule's name")

@@ -237,7 +237,16 @@ class Worker:
             span = tracing_span.__enter__()
             try:
                 try:
-                    result = _plain(await spec.fn(ctx, row["input"]), "the handler's result")
+                    try:
+                        result = _plain(await spec.fn(ctx, row["input"]), "the handler's result")
+                    except Exception as exc:
+                        if ctx._swallowed is not None and exc is not ctx._swallowed:
+                            raise ctx._swallowed from exc
+                        raise
+                    if ctx._swallowed is not None:
+                        # A durable function raised a cancellation (or another error that must end
+                        # the run) and the code that called it carried on regardless.
+                        raise ctx._swallowed
                 finally:
                     if not self._stopping:
                         await ctx._drain()       # steps still running in other tasks record their results first

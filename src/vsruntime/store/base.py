@@ -877,11 +877,14 @@ class SqlStore:
             else:
                 raise Conflict(f"invocation {inv_id} is not paused ({row['status']})")
 
-    def resolve_step(self, inv_id: str, idx: int, action: str, value: Any, message: str, now: float) -> None:
+    def resolve_step(self, inv_id: str, idx: int, action: str, value: Any, message: str, now: float,
+                     memo: str | None = None) -> None:
         """Decide an at-most-once step whose outcome is unknown.
 
         ``complete`` records ``value`` as its result, ``fail`` records a
         failure the handler can catch, ``retry`` lets the step run again.
+        With ``memo``, the decision is about that one part inside the step,
+        and the step then runs again around it.
         """
         if action not in ("complete", "fail", "retry"):
             raise ValueError("action must be complete, fail or retry")
@@ -896,13 +899,25 @@ class SqlStore:
                 raise Conflict(f"entry {idx} of {inv_id} is not a step waiting for a decision")
             e = self._entry(rows[0])
             data = dict(e["data"] or {})
-            if action == "complete":
+            if memo is not None:
+                started = list(data.get("memo_started") or ())
+                if memo not in started:
+                    raise Conflict(f"'{memo}' in entry {idx} of {inv_id} is not waiting for a decision")
+                started.remove(memo)
+                data["memo_started"] = started
+                if action != "retry":
+                    data["memo"] = dict(data.get("memo") or {})
+                    data["memo"][memo] = {"value": value} if action == "complete" else {"error": {
+                        "code": "step_failed", "message": message or f"'{memo}' marked as failed", "data": None}}
+                self._put(t, inv_id, idx, "step", e["name"], "pending", data, None, None, now)
+            elif action == "complete":
                 self._put(t, inv_id, idx, "step", e["name"], "done", data, value, None, now)
             elif action == "fail":
                 err = {"code": "step_failed", "message": message or f"step '{e['name']}' marked as failed", "data": None}
                 self._put(t, inv_id, idx, "step", e["name"], "failed", data, None, err, now)
             else:
                 data["started"] = False
+                data["memo_started"] = []
                 self._put(t, inv_id, idx, "step", e["name"], "pending", data, None, None, now)
             t.x(
                 "UPDATE vsrt_invocations SET status='ready', next_run_at=?, pause_requested=0, pause_reason=NULL, "
