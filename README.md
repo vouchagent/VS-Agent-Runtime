@@ -121,6 +121,12 @@ Code between steps may run more than once. Code inside a step runs again only
 if the process died before its result was recorded. Use `at_most_once=True`
 where even that is not acceptable.
 
+A long step can remember its parts. `await ctx.memo("charge", charge, order)`
+inside a running step runs `charge` once; if the step is tried again, the
+part gives back what it gave before. `at_most_once=True` works on a part as
+it does on a step. A `durable_step` function called inside a running step
+does this by itself, keyed by its name and arguments.
+
 ## The handler context
 
 ```python
@@ -187,7 +193,8 @@ async def decide(ctx, verdict): ...
 | The handler raises `TerminalError` | The invocation ends as failed. Callers get `InvocationFailed`. |
 | The handler raises anything else | The invocation is run again with backoff, up to its limit, then fails (or pauses, with `on_exhausted="pause"`). Finished steps are not repeated. |
 | The worker dies | Its lease runs out and another worker takes the invocation over. A worker that comes back late cannot write: every write names the lease it holds. |
-| An `at_most_once` step was started and its result never recorded | The invocation pauses. A person decides: `resolve_step(id, entry, "complete" \| "fail" \| "retry")`. It is never run again by itself. |
+| An `at_most_once` step was started and its result never recorded | The invocation pauses. A person decides: `resolve_step(id, entry, "complete" \| "fail" \| "retry")`. It is never run again by itself. The same holds for an `at_most_once` part of a step (`memo=` names the part). |
+| The invocation is cancelled and code around a step absorbs `Cancelled` | The invocation still ends as cancelled. A library that catches every exception cannot hide a cancellation, a lost lease or a journal mismatch: the next step raises it again, and the worker ends the run by it. Catching it yourself to undo work in further steps still works; `ctx.cancelled` tells you when the library never let you see it. |
 
 A handler undoes its work by catching the failure:
 
@@ -360,9 +367,11 @@ lose only the resume in the middle of a run.
 [docs/frameworks.md](docs/frameworks.md) has a worked recipe, an example that
 runs with no key and tests for each of **LangGraph**, **OpenAI Agents SDK**,
 **Microsoft Agent Framework** and **Claude Agent SDK**, with what was checked
-and what each one cannot do. Read its "Rules for all four" first: two of the
-frameworks turn a tool's exception into a message for the model, which would
-hide a cancellation unless you add the small guard shown there.
+and what each one cannot do. Two of the frameworks turn a tool's exception
+into a message for the model. The runtime does not let that hide a
+cancellation: the invocation ends as cancelled whatever the framework did
+with the error. With the Claude Agent SDK the whole query is one step, and
+each of your tools it calls is remembered inside that step.
 
 ## Streaming
 
@@ -389,9 +398,11 @@ Over HTTP it is server-sent events: `GET /v1/invocations/{id}/stream`, with
 `vsrt tail <id>` prints it. The console shows it on the invocation's page.
 
 `run_agent(..., stream=True)` does this for you: it emits the model's text, each
-tool call and each tool result. The Claude and OpenAI Chat adapters pass the
-text on piece by piece when given an async client; the other adapters emit
-each turn's text whole.
+tool call and each tool result. Every adapter passes the text on piece by
+piece as the model writes it: Claude, OpenAI Chat, OpenAI Responses and
+Gemini when given an async client, Bedrock through `converse_stream`. With a
+blocking client, or `bedrock_converse(..., streaming=False)`, each turn's
+text is emitted whole.
 
 A stream is a live view, not part of the journal. A step that is tried again
 sends its events again, marked with the step's name and the number of the try
@@ -709,12 +720,18 @@ worker.service("orders").handler("place", async (ctx, order) => {
 await worker.start();
 ```
 
-It has steps with retries and `atMostOnce`, sleep, signals, call and send,
-entity state, streaming, cancellation with clean-up, and pause. It does not
-have workflows and promises, callbacks, `wait_any`/`wait_all`, parallel steps
-or handler versions side by side; see its README. It is not on npm yet: build
-it from this repository. The worker protocol is four HTTP calls
-(`/v1/worker/...`), so another language can follow the same pattern.
+It has what the Python context has: steps with retries, timeouts and
+`atMostOnce`, steps side by side (`Promise.all`), timers, signals, callbacks,
+`waitAny` and `waitAll`, call, spawn, send and attach, entities with state,
+workflows with promises, several versions of a handler side by side,
+`ctx.patched`, replay-safe `random`, `uuid` and `now`, streaming,
+cancellation with clean-up, and pause. It does not have tracing spans,
+`record_usage`, `memo`, or the agent loop and model adapters; see its README.
+It is not on npm yet: the name `vs-agent-runtime` is free and a release
+workflow is ready, but publishing needs the owner's npm account (see
+[Releasing](CONTRIBUTING.md#releasing)). Until then build it from this
+repository. The worker protocol is four HTTP calls (`/v1/worker/...`), so
+another language can follow the same pattern.
 
 ## Scale
 
@@ -752,17 +769,17 @@ not across regions.
 - **Search inside encrypted values.** With encryption on, the database cannot
   filter by what is inside an input or a result. Keys, names and statuses stay
   searchable.
-- **Other languages beyond TypeScript**, and the parts of the Python context
-  the TypeScript SDK leaves out (listed above).
-- **Token-by-token streaming in every adapter.** Claude and OpenAI Chat
-  stream; OpenAI Responses, Bedrock and Gemini emit each turn whole.
-- **Durable tools inside a Claude Agent SDK query.** Its loop runs in another
-  program, so a whole query is one step; see [docs/frameworks.md](docs/frameworks.md).
+- **Other languages beyond TypeScript.** In the TypeScript SDK: tracing
+  spans, `record_usage`, `memo` and the agent loop are Python only.
+- **Replay of the model calls inside a Claude Agent SDK query.** Its loop
+  runs in another program. A query that is tried again asks the model again;
+  your own tools it calls are remembered and not repeated, but the tools
+  built into that program are not. See [docs/frameworks.md](docs/frameworks.md).
 - **Its own storage, sharding or more than one region.** One database holds
   everything; see [Scale](#scale).
 - **A published package.** The PyPI package and the container image are built
   and checked in CI; publishing them needs the repository owner's accounts
-  (see [Releasing](CONTRIBUTING.md#releasing)). The TypeScript SDK is not on npm.
+  (see [Releasing](CONTRIBUTING.md#releasing)). The same holds for the TypeScript SDK on npm.
 
 Not exercised against the real thing: SQS, Kafka and AWS KMS were tested with
 stand-in clients, the chart was rendered and validated but not installed on a

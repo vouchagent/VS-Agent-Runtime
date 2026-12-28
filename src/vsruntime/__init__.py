@@ -13,7 +13,7 @@ from .runtime import Runtime, acting_as
 from .store import open_store
 from .worker import Worker
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Runtime", "acting_as", "Worker", "Context", "current_context", "durable_step", "DurableFuture", "Handle", "Callback", "RetryPolicy", "NO_RETRY",

@@ -67,6 +67,21 @@ After that every published release is uploaded, with no token stored
 anywhere. To upload one by hand instead: `twine upload dist/*` with a PyPI
 API token.
 
+**Publishing the TypeScript SDK to npm** is switched off in the same way.
+The name `vs-agent-runtime` was free on 28 December 2026. Once, by an owner:
+
+1. Publish the first version by hand from `sdk/typescript`, signed in to npm:
+   `npm install && npm run build && npm publish`. npm needs the package to
+   exist before a trusted publisher can be added to it.
+2. On npmjs.com, in the package's settings, add a *trusted publisher*:
+   GitHub Actions, organisation `vouchagent`, repository `VS-Agent-Runtime`,
+   workflow `npm.yml`, environment `npm`.
+3. In the repository, create an environment named `npm` and a repository
+   variable `NPM_PUBLISH` with the value `true`.
+
+After that `.github/workflows/npm.yml` publishes every release, with no
+token stored. Until then it only builds the package and lists its files.
+
 ## Security
 
 Do not open a public issue for a vulnerability. See [SECURITY.md](SECURITY.md).

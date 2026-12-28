@@ -3,6 +3,35 @@
 Notable changes to VS Agent Runtime. Versions follow [semantic versioning](https://semver.org/);
 until 1.0 a minor version may change the API.
 
+## 0.3.0 - 2026-12-28
+
+No change to the tables. Roll the server before TypeScript workers on 0.3:
+they use worker operations a 0.2 server does not have.
+
+- **TypeScript SDK on a par with Python.** Workflows and promises, callbacks,
+  `waitAny` and `waitAll`, timers and futures, `spawn` and `attach`, steps
+  side by side with `Promise.all`, several versions of a handler side by
+  side, `ctx.patched`, step timeouts, replay-safe `random`, `uuid` and `now`,
+  and `onExhausted: "pause"`. The client can answer callbacks and promises.
+  The futures are not awaitable themselves: `await future.result()`.
+- **Parts of a step are remembered.** `ctx.memo(key, fn)` inside a running
+  step runs `fn` once across the step's tries. A `durable_step` function
+  called inside a running step does it by itself. So a tool called inside a
+  Claude Agent SDK query, which is one step, is no longer repeated when the
+  query is tried again. `at_most_once` parts pause for a decision:
+  `resolve_step(..., memo=key)`, `vsrt resolve-step --memo`, and the console.
+- **A cancellation cannot be absorbed.** If code around a step swallows
+  `Cancelled`, a lost lease or a journal mismatch, as OpenAI Agents SDK and
+  Microsoft Agent Framework do with a tool's exception, the next step raises
+  it again and the invocation ends by it. `ctx.cancelled` is new.
+  **Changed:** a handler that caught `Cancelled` and returned a result used
+  to complete; it now ends as cancelled.
+- **Every model adapter streams text as it arrives.** OpenAI Responses,
+  Bedrock (`converse_stream`; `streaming=False` to keep to `converse`) and
+  Gemini join Claude and OpenAI Chat.
+- **npm.** A release workflow publishes the TypeScript SDK once the owner
+  turns it on.
+
 ## 0.2.0 - 2026-12-28
 
 Upgrading from 0.1: the tables upgrade themselves on first start; roll every
