@@ -42,8 +42,24 @@ def openai_responses(client: Any, model: str, **params):
     its reasoning can be sent back.
     """
     params.setdefault("store", False)
+    live = type(client).__name__.startswith("Async")      # words can be passed on as they arrive
 
-    async def call(messages: list[dict], tools: list[dict]) -> dict:
+    async def streamed(request: dict, on_text):
+        response = None
+        async for event in await client.responses.create(**request, stream=True):
+            kind = getattr(event, "type", "")
+            if kind == "response.output_text.delta":
+                on_text(event.delta)
+            elif kind in ("response.completed", "response.incomplete", "response.failed"):
+                response = event.response
+        if response is None:
+            raise ConnectionError("the stream ended before the reply was complete")
+        if getattr(response, "status", None) == "failed":
+            raise RuntimeError(f"the model call failed: {dump(getattr(response, 'error', None))}")
+        return response
+
+    async def call(messages: list[dict], tools: list[dict], on_text=None) -> dict:
+        """``on_text``, if given, is called with each piece of text as the model writes it."""
         system, items = to_request(messages)
         request = dict(model=model, input=items, **params)
         if system:
@@ -52,7 +68,10 @@ def openai_responses(client: Any, model: str, **params):
             request["tools"] = [{"type": "function", "name": t["name"], "description": t.get("description", ""),
                                  "parameters": t.get("parameters") or {"type": "object", "properties": {}}}
                                 for t in tools]
-        response = await invoke(client.responses.create, **request)
+        if on_text is not None and live:
+            response = await streamed(request, on_text)
+        else:
+            response = await invoke(client.responses.create, **request)
         if getattr(response, "status", None) == "incomplete":
             reason = getattr(getattr(response, "incomplete_details", None), "reason", None) or "unknown"
             code = "max_tokens" if reason == "max_output_tokens" else "refusal"
@@ -69,6 +88,8 @@ def openai_responses(client: Any, model: str, **params):
             elif item.get("type") == "function_call":
                 calls.append({"id": item["call_id"], "name": item["name"],
                               "arguments": json.loads(item.get("arguments") or "{}")})
+        if on_text is not None and not live and text:
+            on_text("".join(text))
         return {"content": "".join(text) or None, "tool_calls": calls,
                 "raw": {"provider": PROVIDER, "content": output},
                 "usage": dump(response.usage), "model": response.model}

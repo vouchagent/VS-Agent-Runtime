@@ -74,7 +74,7 @@ REPLIES = {
 def _kind(path: str) -> str:
     if "/converse" in path:
         return "bedrock"
-    if "generateContent" in path:
+    if "generatecontent" in path.lower():
         return "gemini"
     if path.endswith("/chat/completions"):
         return "chat"
@@ -88,7 +88,20 @@ def _pieces(text: str) -> list[str]:
     return [w + (" " if n < len(words) - 1 else "") for n, w in enumerate(words)]
 
 
-def _sse(kind: str, reply: dict) -> str:
+def _aws_event(kind: str, payload: dict) -> bytes:
+    """One message in the AWS event stream encoding, as Bedrock sends a streamed reply."""
+    import struct
+    import zlib
+    headers = b""
+    for name, value in ((":event-type", kind), (":content-type", "application/json"), (":message-type", "event")):
+        headers += bytes([len(name)]) + name.encode() + b"\x07" + struct.pack(">H", len(value)) + value.encode()
+    body = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    message = prelude + struct.pack(">I", zlib.crc32(prelude)) + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+def _sse(kind: str, reply: dict):
     """The same reply as the provider would stream it, a few characters at a time."""
     out = []
 
@@ -116,6 +129,46 @@ def _sse(kind: str, reply: dict) -> str:
                              "usage": {"output_tokens": reply["usage"]["output_tokens"]}})
         ev("message_stop", {"type": "message_stop"})
         return "".join(out)
+    if kind == "responses":
+        n = 0
+        for item in reply["output"]:
+            for part in item.get("content") or []:
+                for piece in _pieces(part.get("text") or ""):
+                    n += 1
+                    ev("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item["id"],
+                                                      "output_index": 0, "content_index": 0, "delta": piece,
+                                                      "sequence_number": n, "logprobs": []})
+        ev("response.completed", {"type": "response.completed", "response": reply, "sequence_number": n + 1})
+        return "".join(out)
+    if kind == "gemini":
+        parts = reply["candidates"][0]["content"]["parts"]
+        if "text" not in parts[0]:
+            ev(None, reply)                           # a function call arrives whole
+        else:
+            pieces = _pieces(parts[0]["text"])
+            for i, piece in enumerate(pieces):
+                chunk = {"candidates": [{"content": {"role": "model", "parts": [{"text": piece}]}}]}
+                if i == len(pieces) - 1:
+                    chunk["candidates"][0]["finishReason"] = "STOP"
+                    chunk["usageMetadata"] = reply["usageMetadata"]
+                ev(None, chunk)
+        return "".join(out)
+    if kind == "bedrock":
+        frames = [_aws_event("messageStart", {"role": "assistant"})]
+        for i, block in enumerate(reply["output"]["message"]["content"]):
+            if "toolUse" in block:
+                use, args = block["toolUse"], json.dumps(block["toolUse"]["input"])
+                frames.append(_aws_event("contentBlockStart", {"contentBlockIndex": i, "start": {"toolUse": {
+                    "toolUseId": use["toolUseId"], "name": use["name"]}}}))
+                for part in (args[:6], args[6:]):
+                    frames.append(_aws_event("contentBlockDelta", {"contentBlockIndex": i, "delta": {"toolUse": {"input": part}}}))
+            else:
+                for piece in _pieces(block["text"]):
+                    frames.append(_aws_event("contentBlockDelta", {"contentBlockIndex": i, "delta": {"text": piece}}))
+            frames.append(_aws_event("contentBlockStop", {"contentBlockIndex": i}))
+        frames.append(_aws_event("messageStop", {"stopReason": reply["stopReason"]}))
+        frames.append(_aws_event("metadata", {"usage": reply["usage"], "metrics": reply["metrics"]}))
+        return b"".join(frames)
     base = {"id": reply["id"], "object": "chat.completion.chunk", "created": 1, "model": reply["model"]}
     choice = reply["choices"][0]
     msg = choice["message"]
@@ -143,10 +196,12 @@ def provider():
             kind = _kind(self.path)
             n = sum(1 for s in seen if s["kind"] == kind)
             seen.append({"kind": kind, "path": self.path, "body": body, "headers": dict(self.headers)})
-            if body.get("stream"):
-                data = _sse(kind, REPLIES[kind][min(n, 1)]).encode()
+            if body.get("stream") or "streamGenerateContent" in self.path or "converse-stream" in self.path:
+                seen[-1]["streamed"] = True
+                data = _sse(kind, REPLIES[kind][min(n, 1)])
+                data = data if isinstance(data, bytes) else data.encode()
                 self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-type", "application/vnd.amazon.eventstream" if kind == "bedrock" else "text/event-stream")
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -390,11 +445,37 @@ def test_the_models_words_are_streamed_as_they_arrive(provider):
     assert out["messages"][1]["tool_calls"] == [{"id": "call_1", "name": "lookup", "arguments": ARGS}]
     assert (w.counters["tokens_in"], w.counters["tokens_out"]) == (2, 2)
 
-    # A blocking client, and an adapter with no streaming of its own, give each turn's text whole.
-    _, text, _, _ = _streamed(claude(anthropic.Anthropic(api_key="test", base_url=url, max_retries=0)))
-    assert text == [TEXT]
+    seen.clear()
+    from vsruntime.models import gemini, openai_responses
+    out, text, other, w = _streamed(openai_responses(openai.AsyncOpenAI(api_key="test", base_url=url + "/v1", max_retries=0), "m"))
+    assert text == words and other == ["tool_call", "tool_result", "done"] and all(s.get("streamed") for s in seen)
+    assert out["messages"][1]["raw"]["content"][0]["encrypted_content"] == "enc"       # reasoning still goes back unchanged
+    assert (w.counters["tokens_in"], w.counters["tokens_out"]) == (2, 2)
+
+    seen.clear()
     boto3 = pytest.importorskip("boto3")
     client = boto3.client("bedrock-runtime", region_name="us-east-1", endpoint_url=url, aws_access_key_id="x",
                           aws_secret_access_key="x")
-    _, text, _, _ = _streamed(bedrock_converse(client, "some.model"))
+    out, text, other, w = _streamed(bedrock_converse(client, "some.model"))
+    assert text == words and other == ["tool_call", "tool_result", "done"]
+    assert all("converse-stream" in s["path"] for s in seen)
+    assert out["messages"][1]["tool_calls"] == [{"id": "tu_1", "name": "lookup", "arguments": ARGS}]
+    assert out["messages"][1]["raw"]["content"] == [{"toolUse": {"toolUseId": "tu_1", "name": "lookup", "input": ARGS}}]
+    assert (w.counters["tokens_in"], w.counters["tokens_out"]) == (2, 2)
+
+    seen.clear()
+    genai = pytest.importorskip("google.genai")
+    g = genai.Client(api_key="test", http_options={"base_url": url})
+    out, text, other, w = _streamed(gemini(g, "gemini-test"))
+    assert text == words and other == ["tool_call", "tool_result", "done"]
+    assert all("streamGenerateContent" in s["path"] for s in seen)
+    assert out["messages"][1]["raw"]["content"]["parts"][0]["thought_signature"]       # the signature still goes back
+    assert out["messages"][3]["raw"]["content"]["parts"] == [{"text": TEXT}]            # the pieces are one part again
+
+    # A blocking client, or an adapter told not to stream, gives each turn's text whole.
+    _, text, _, _ = _streamed(claude(anthropic.Anthropic(api_key="test", base_url=url, max_retries=0)))
+    assert text == [TEXT]
+    _, text, _, _ = _streamed(openai_responses(openai.OpenAI(api_key="test", base_url=url + "/v1", max_retries=0), "m"))
+    assert text == [TEXT]
+    _, text, _, _ = _streamed(bedrock_converse(client, "some.model", streaming=False))
     assert text == [TEXT]
