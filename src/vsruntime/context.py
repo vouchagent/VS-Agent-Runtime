@@ -1,0 +1,671 @@
+"""The context a handler receives: every durable operation goes through it.
+
+A handler is ordinary Python. Each operation on the context is written to the
+invocation's journal. When the invocation runs again (after a crash, a retry,
+or a wait), the handler starts from the top and each operation returns what the
+journal recorded instead of acting again, until it reaches the first operation
+that has not happened yet.
+
+To wait for several things at once, create futures and pass them to
+``wait_any`` or ``wait_all``. Steps started side by side (for example with
+``asyncio.gather``) are run one after another, in a fixed order.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import random
+import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from functools import partial
+from typing import Any, Awaitable, Callable
+
+from .errors import (Cancelled, InvocationFailed, NonDeterminismError, OutcomeUnknown, Rejected,
+                     StepFailed, TerminalError, WaitTimeout, _Pause, _Retry, _Suspend)
+from .retry import RetryPolicy
+
+
+_CURRENT: ContextVar["Context | None"] = ContextVar("vsruntime_context", default=None)
+_IN_STEP: ContextVar[bool] = ContextVar("vsruntime_in_step", default=False)
+
+
+def current_context() -> "Context | None":
+    """The context of the handler this code is running under, or None outside a handler."""
+    return _CURRENT.get()
+
+
+def _plain(value: Any, what: str) -> Any:
+    """Return ``value`` as plain JSON data, or refuse it."""
+    try:
+        return json.loads(json.dumps(value))
+    except (TypeError, ValueError) as exc:
+        raise TerminalError(f"{what} is not JSON data: {exc}", code="not_json") from exc
+
+
+class DurableFuture:
+    """Something the invocation can wait for. Await it, or give several to
+    ``ctx.wait_any`` / ``ctx.wait_all``."""
+
+    kind = ""
+
+    def __init__(self, ctx: "Context", idx: int, name: str):
+        self._ctx = ctx
+        self.idx = idx
+        self.name = name
+
+    @property
+    def _entry(self) -> dict:
+        return self._ctx._entries[self.idx]
+
+    @property
+    def done(self) -> bool:
+        return self._entry["status"] != "pending"
+
+    def __await__(self):
+        return self._ctx._await(self).__await__()
+
+    def _wake_at(self) -> float | None:
+        return None
+
+    async def _poll(self) -> None:
+        raise NotImplementedError
+
+    def _value(self) -> Any:
+        raise NotImplementedError
+
+    def _check(self) -> dict:
+        e = self._entry
+        if e["status"] == "cancelled":
+            self._ctx._cancel_seen = True
+            raise Cancelled("invocation cancelled")
+        return e
+
+
+class Timer(DurableFuture):
+    kind = "sleep"
+
+    def _wake_at(self) -> float | None:
+        return self._entry["data"]["wake_at"]
+
+    async def _poll(self) -> None:
+        if self._ctx._now() >= self._wake_at():
+            await self._ctx._put(self.idx, self.kind, self.name, "done", data=self._entry["data"])
+
+    def _value(self) -> None:
+        self._check()
+        return None
+
+
+class SignalFuture(DurableFuture):
+    kind = "signal"
+
+    def _wake_at(self) -> float | None:
+        return (self._entry["data"] or {}).get("deadline")
+
+    async def _poll(self) -> None:
+        c = self._ctx
+        data = self._entry["data"]
+        e = await c._db(c._store.try_signal, c.invocation_id, c._epoch, self.idx, self.name, data, c._now())
+        if e is not None:
+            c._entries[self.idx] = e
+        elif self._wake_at() is not None and c._now() >= self._wake_at():
+            await c._put(self.idx, self.kind, self.name, "done", data=data, value={"timeout": True})
+
+    def _value(self) -> Any:
+        v = self._check()["value"]
+        if v.get("timeout"):
+            raise WaitTimeout(f"nothing arrived for '{self.name}' within the time limit")
+        if v.get("error"):
+            raise TerminalError.from_json(v["error"])
+        return v.get("payload")
+
+
+class Handle(DurableFuture):
+    """A wait on another invocation. ``await handle`` gives its result."""
+
+    kind = "call"
+
+    def __init__(self, ctx: "Context", idx: int, name: str, kind: str = "call"):
+        super().__init__(ctx, idx, name)
+        self.kind = kind
+
+    @property
+    def invocation_id(self) -> str:
+        return self._entry["data"]["child_id"]
+
+    @property
+    def _owned(self) -> bool:
+        return bool(self._entry["data"].get("owned"))
+
+    async def _poll(self) -> None:
+        c = self._ctx
+        e = await c._db(c._store.try_child, c.invocation_id, c._epoch, self.idx, self.kind, self.name,
+                        self._entry["data"], c._now())
+        if e is not None:
+            c._entries[self.idx] = e
+
+    def _value(self) -> Any:
+        v = self._check()["value"]
+        if v["status"] == "completed":
+            return v["result"]
+        err = v.get("error") or {}
+        message = err.get("message") or f"invocation {self.invocation_id} ended as {v['status']}"
+        raise InvocationFailed(message, data={"invocation_id": self.invocation_id, "status": v["status"], "error": err})
+
+
+class PromiseFuture(DurableFuture):
+    kind = "promise"
+
+    async def _poll(self) -> None:
+        c = self._ctx
+        e = await c._db(c._store.try_promise, c.invocation_id, c._epoch, self.idx, self.name, c._now())
+        if e is not None:
+            c._entries[self.idx] = e
+
+    def _value(self) -> Any:
+        v = self._check()["value"]
+        if v.get("error"):
+            raise TerminalError.from_json(v["error"])
+        return v.get("value")
+
+
+class Callback:
+    """A one-time address to hand to an outside system or a person.
+
+    Give ``callback.id`` away; whoever holds it answers with
+    ``runtime.resolve_callback`` or ``runtime.reject_callback``.
+    """
+
+    def __init__(self, ctx: "Context", n: int):
+        self._ctx = ctx
+        self._name = f"__cb{n}"
+        self.id = f"{ctx.invocation_id}.cb{n}"
+
+    async def future(self, timeout: float | None = None) -> SignalFuture:
+        return await self._ctx.signal_future(self._name, timeout=timeout)
+
+    async def result(self, timeout: float | None = None) -> Any:
+        return await (await self.future(timeout))
+
+
+class State:
+    """Values kept for the key of an entity or a workflow."""
+
+    def __init__(self, ctx: "Context"):
+        self._ctx = ctx
+
+    def _need_key(self) -> None:
+        if self._ctx.key is None:
+            raise TerminalError("state belongs to a key: only entity and workflow handlers have it", code="no_state")
+
+    def _need_write(self) -> None:
+        self._need_key()
+        if not self._ctx._spec.writes_state:
+            raise TerminalError("this handler shares its key with others and may only read state", code="read_only")
+
+    async def get(self, name: str, default: Any = None) -> Any:
+        c = self._ctx
+        self._need_key()
+        async with c._op():
+            idx, e = c._next("state_get", name)
+            if e is None:
+                c._check_pause()
+                e, flags = await c._db(c._store.state_read, c.invocation_id, c._epoch, idx, name, c._now())
+                c._entries[idx] = e
+                c._set_flags(flags)
+            return e["value"]["value"] if e["value"]["found"] else default
+
+    async def keys(self) -> list[str]:
+        c = self._ctx
+        self._need_key()
+        async with c._op():
+            idx, e = c._next("state_keys", "")
+            if e is None:
+                c._check_pause()
+                e, flags = await c._db(c._store.state_read, c.invocation_id, c._epoch, idx, None, c._now())
+                c._entries[idx] = e
+                c._set_flags(flags)
+            return list(e["value"]["names"])
+
+    async def set(self, name: str, value: Any) -> None:
+        await self._write("state_set", name, [("set", name, _plain(value, f"state '{name}'"))])
+
+    async def delete(self, name: str) -> None:
+        await self._write("state_delete", name, [("delete", name)])
+
+    async def clear(self) -> None:
+        await self._write("state_clear", "", [("clear",)])
+
+    async def _write(self, kind: str, name: str, ops: list) -> None:
+        c = self._ctx
+        self._need_write()
+        async with c._op():
+            idx, e = c._next(kind, name)
+            if e is None:
+                c._check_pause()
+                await c._put(idx, kind, name, "done", state_ops=ops)
+
+
+class Context:
+    def __init__(self, worker, row: dict, spec, journal: list[dict]):
+        self._worker = worker
+        self._rt = worker.runtime
+        self._store = self._rt.store
+        self._spec = spec
+        self._epoch: int = row["epoch"]
+        self.invocation_id: str = row["id"]
+        self.service: str = row["service"]
+        self.handler: str = row["handler"]
+        self.key: str | None = row["obj_key"]
+        self.attempt: int = row["attempt"]
+        self.headers: dict = row.get("headers") or {}
+        self.idempotency_key: str | None = row.get("idempotency_key")
+        self._parent_id: str | None = row.get("parent_id")
+        self._entries: dict[int, dict] = {e["idx"]: e for e in journal}
+        self._cursor = 0
+        self._callbacks = 0
+        self._serial = asyncio.Lock()
+        self._cancel = bool(row["cancel_requested"])
+        self._cancel_seen = any(e["status"] == "cancelled" for e in journal)
+        self._pause = bool(row["pause_requested"])
+        self._pause_reason = row.get("pause_reason") or ""
+        #: Random numbers that come out the same on every replay.
+        self.random = random.Random(self.invocation_id)
+        self.state = State(self)
+
+    # ------------------------------------------------------------ plumbing
+
+    def _now(self) -> float:
+        return self._rt.clock()
+
+    async def _db(self, fn, *args, **kwargs):
+        return await asyncio.to_thread(partial(fn, *args, **kwargs))
+
+    def _set_flags(self, flags: dict) -> None:
+        self._cancel = self._cancel or flags["cancel"]
+        self._pause = flags["pause"]
+
+    async def _put(self, idx: int, kind: str, name: str, status: str, **kw) -> dict:
+        entry, flags = await self._db(self._store.put_entry, self.invocation_id, self._epoch, idx, kind, name,
+                                      status, self._now(), **kw)
+        self._entries[idx] = entry
+        self._set_flags(flags)
+        return entry
+
+    @asynccontextmanager
+    async def _op(self):
+        """One operation at a time, in the order they were asked for.
+
+        Tasks that use the context side by side are served first come, first
+        served, which is the same order on every replay.
+        """
+        if _IN_STEP.get():
+            raise RuntimeError("code inside a step cannot use the context: a step is one action, "
+                               "and what it does is not journaled piece by piece")
+        async with self._serial:
+            yield
+
+    def _next(self, kind: str, name: str) -> tuple[int, dict | None]:
+        idx = self._cursor
+        self._cursor += 1
+        e = self._entries.get(idx)
+        if e is not None and (e["kind"] != kind or e["name"] != name):
+            raise NonDeterminismError(
+                f"entry {idx} of {self.invocation_id}: the journal recorded {e['kind']} '{e['name']}' "
+                f"but the handler now asks for {kind} '{name}'"
+            )
+        return idx, e
+
+    def _check_pause(self) -> None:
+        if self._pause:
+            raise _Pause(self._pause_reason or "paused by an operator")
+
+    async def _gate(self, idx: int, kind: str, name: str, data: Any = None) -> None:
+        """Before acting: stop here if an operator asked for a pause or a cancel."""
+        self._check_pause()
+        if self._cancel and not self._cancel_seen:
+            await self._put(idx, kind, name, "cancelled", data=data)
+            self._cancel_seen = True
+            raise Cancelled("invocation cancelled")
+
+    def _settled(self, e: dict | None) -> dict | None:
+        if e is None or e["status"] == "pending":
+            return None
+        if e["status"] == "cancelled":
+            self._cancel_seen = True
+            raise Cancelled("invocation cancelled")
+        if e["status"] == "failed":
+            raise TerminalError.from_json(e["error"])
+        return e
+
+    @property
+    def replaying(self) -> bool:
+        """True while the handler is passing operations that already happened."""
+        e = self._entries.get(self._cursor)
+        return e is not None and e["status"] != "pending"
+
+    # ---------------------------------------------------------------- steps
+
+    async def step(self, name: str, fn: Callable[..., Any], *args, retry: RetryPolicy | None = None,
+                   at_most_once: bool = False, timeout: float | None = None,
+                   encode: Callable[[Any], Any] | None = None, decode: Callable[[Any], Any] | None = None,
+                   **kwargs) -> Any:
+        """Run ``fn`` once and remember its result.
+
+        Put every action with an outside effect, and anything not
+        deterministic, in a step. The result must be JSON data; for anything
+        else give ``encode`` (result to JSON data) and ``decode`` (back again).
+
+        A failing step is tried again under ``retry``. When the tries run out
+        it raises ``StepFailed``, which the handler can catch.
+
+        ``at_most_once=True`` is for actions that must never happen twice (a
+        send, a payment). The step is marked as started before it runs. If the
+        process dies before the result is recorded, nobody can know whether the
+        action happened, so the invocation is paused for a person to decide
+        (``runtime.resolve_step``). A failure is not retried.
+        """
+        async with self._op():
+            idx, e = self._next("step", name)
+            done = self._settled(e)
+            if done is not None:
+                return decode(done["value"]) if decode else done["value"]
+            data = dict((e or {}).get("data") or {"attempts": 0})
+            if data.get("started"):
+                raise await self._unknown(name, idx)
+            await self._gate(idx, "step", name, data)
+            policy = retry or self._worker.step_retry
+            while True:
+                if at_most_once:
+                    data["started"] = True
+                    await self._put(idx, "step", name, "pending", data=data)
+                try:
+                    result = await self._invoke(fn, args, kwargs, timeout)
+                    value = _plain(encode(result) if encode else result, f"the result of step '{name}'")
+                except OutcomeUnknown:
+                    data["started"] = True
+                    await self._put(idx, "step", name, "pending", data=data)
+                    raise await self._unknown(name, idx) from None
+                except TerminalError as exc:
+                    await self._put(idx, "step", name, "failed", data=data, error=exc.to_json())
+                    raise
+                except Exception as exc:
+                    data["attempts"] = data.get("attempts", 0) + 1
+                    data["last_error"] = repr(exc)[:500]
+                    if at_most_once or not policy.allows(data["attempts"], exc):
+                        err = StepFailed(f"step '{name}' failed after {data['attempts']} "
+                                         f"{'try' if data['attempts'] == 1 else 'tries'}: {exc!r}"[:1000])
+                        await self._put(idx, "step", name, "failed", data=data, error=err.to_json())
+                        raise err from exc
+                    await self._put(idx, "step", name, "pending", data=data)
+                    delay = policy.delay(data["attempts"])
+                    if delay <= self._worker.inline_wait:
+                        await asyncio.sleep(delay)
+                        continue
+                    raise _Retry(delay, data["last_error"]) from None
+                else:
+                    await self._put(idx, "step", name, "done", data=data, value=value)
+                    return decode(value) if decode else value
+
+    async def _unknown(self, name: str, idx: int) -> _Pause:
+        reason = (f"step '{name}' (entry {idx}) was started but its outcome was not recorded; "
+                  f"decide with resolve_step: complete, fail or retry")
+        await self._db(self._store.pause_running, self.invocation_id, self._epoch, reason, self._now())
+        return _Pause(reason, stored=True)
+
+    @staticmethod
+    async def _invoke(fn, args, kwargs, timeout):
+        token = _IN_STEP.set(True)
+        try:
+            if inspect.iscoroutinefunction(fn):
+                coro = fn(*args, **kwargs)
+                return await (asyncio.wait_for(coro, timeout) if timeout else coro)
+            result = await asyncio.wait_for(asyncio.to_thread(partial(fn, *args, **kwargs)), timeout)
+            if inspect.isawaitable(result):
+                result = await (asyncio.wait_for(result, timeout) if timeout else result)
+            return result
+        finally:
+            _IN_STEP.reset(token)
+
+    async def now(self) -> float:
+        """The current time, recorded so a replay sees the same time."""
+        return await self.step("ctx.now", self._now)
+
+    def uuid(self) -> str:
+        """A random id that is the same on every replay."""
+        return str(uuid.UUID(int=self.random.getrandbits(128), version=4))
+
+    # ---------------------------------------------------------------- waits
+
+    async def _await(self, fut: DurableFuture) -> Any:
+        async with self._op():
+            if not fut.done:
+                async def cancel():
+                    await self._put(fut.idx, fut.kind, fut.name, "cancelled", data=fut._entry["data"])
+                await self._block([fut], False, cancel)
+            return fut._value()
+
+    async def _block(self, futs: list[DurableFuture], need_all: bool, on_cancel: Callable[[], Awaitable]) -> None:
+        """Return when one (or all) of the futures is settled; otherwise park the invocation."""
+        while True:
+            self._check_pause()
+            if self._cancel and not self._cancel_seen:
+                await on_cancel()
+                self._cancel_seen = True
+                raise Cancelled("invocation cancelled")
+            for f in futs:
+                if not f.done:
+                    await f._poll()
+            pending = [f for f in futs if not f.done]
+            if not pending or (not need_all and len(pending) < len(futs)):
+                return
+            now = self._now()
+            timers = [w for w in (f._wake_at() for f in pending) if w is not None]
+            wake = min(timers) if timers else None
+            if wake is not None and wake - now <= self._worker.inline_wait:
+                await asyncio.sleep(max(0.0, wake - now))
+                continue
+            children = [f.invocation_id for f in pending if isinstance(f, Handle)]
+            if any(isinstance(f, Handle) and not f._owned for f in pending):
+                # Nobody wakes us for an invocation we did not start: look again shortly.
+                recheck = now + self._worker.recheck_interval
+                wake = recheck if wake is None else min(wake, recheck)
+            parked = await self._db(
+                self._store.suspend, self.invocation_id, self._epoch, wake, now,
+                signals=[f.name for f in pending if isinstance(f, SignalFuture)],
+                children=children,
+                promises=[f.name for f in pending if isinstance(f, PromiseFuture)],
+                key=(self.service, self.key) if self.key is not None else None,
+            )
+            if parked:
+                raise _Suspend()
+
+    async def timer(self, seconds: float, name: str = "sleep") -> Timer:
+        """A future that settles after ``seconds``. The wait survives restarts and holds no worker."""
+        async with self._op():
+            idx, e = self._next("sleep", name)
+            if e is None:
+                self._check_pause()
+                await self._put(idx, "sleep", name, "pending", data={"wake_at": self._now() + max(0.0, seconds)})
+            return Timer(self, idx, name)
+
+    async def sleep(self, seconds: float, name: str = "sleep") -> None:
+        await (await self.timer(seconds, name))
+
+    async def signal_future(self, name: str, timeout: float | None = None) -> SignalFuture:
+        """A future for the next signal called ``name`` sent to this invocation."""
+        async with self._op():
+            idx, e = self._next("signal", name)
+            if e is None:
+                self._check_pause()
+                data = {"deadline": self._now() + timeout} if timeout is not None else {}
+                await self._put(idx, "signal", name, "pending", data=data)
+            return SignalFuture(self, idx, name)
+
+    async def wait_signal(self, name: str, timeout: float | None = None) -> Any:
+        """Wait for a signal and return its payload. Raises ``WaitTimeout`` when the time limit runs out.
+
+        Signals sent before the handler asks are kept, and are handed out in the order they arrived.
+        """
+        return await (await self.signal_future(name, timeout))
+
+    def callback(self) -> Callback:
+        """Make a one-time address an outside system or a person can answer."""
+        n = self._callbacks
+        self._callbacks += 1
+        return Callback(self, n)
+
+    async def wait_any(self, *futures: DurableFuture) -> int:
+        """Wait until one of the futures settles and return its position."""
+        async with self._op():
+            idx, e = self._next("any", "")
+            done = self._settled(e)
+            if done is not None:
+                return done["value"]
+            await self._gate(idx, "any", "")
+
+            async def cancel():
+                await self._put(idx, "any", "", "cancelled")
+            await self._block(list(futures), False, cancel)
+            winner = next(i for i, f in enumerate(futures) if f.done)
+            await self._put(idx, "any", "", "done", value=winner)
+            return winner
+
+    async def wait_all(self, *futures: DurableFuture) -> list:
+        """Wait until every future settles and return their results in order.
+        Raises the first failure among them."""
+        async with self._op():
+            idx, e = self._next("all", "")
+            if self._settled(e) is None:
+                await self._gate(idx, "all", "")
+
+                async def cancel():
+                    await self._put(idx, "all", "", "cancelled")
+                await self._block(list(futures), True, cancel)
+                await self._put(idx, "all", "", "done")
+            return [f._value() for f in futures]
+
+    # ------------------------------------------------- calling other handlers
+
+    async def spawn(self, target, input: Any = None, *, key: str | None = None, delay: float | None = None,
+                    idempotency_key: str | None = None, headers: dict | None = None,
+                    limits: list | tuple | None = None) -> Handle:
+        """Start another handler and return a handle to await later. Use it to run several calls side by side."""
+        spec = self._rt._spec(target)
+        name = f"{spec.service}.{spec.name}"
+        async with self._op():
+            idx, e = self._next("call", name)
+            if e is None:
+                self._check_pause()
+                inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers,
+                                               parent_id=self.invocation_id, limits=limits)
+                await self._put(idx, "call", name, "pending", child=inv)
+            return Handle(self, idx, name)
+
+    async def call(self, target, input: Any = None, *, key: str | None = None,
+                   idempotency_key: str | None = None, headers: dict | None = None,
+                   limits: list | tuple | None = None) -> Any:
+        """Call another handler and wait for its result. Raises ``InvocationFailed`` if it does not complete."""
+        return await (await self.spawn(target, input, key=key, idempotency_key=idempotency_key, headers=headers,
+                                       limits=limits))
+
+    async def send(self, target, input: Any = None, *, key: str | None = None, delay: float | None = None,
+                   idempotency_key: str | None = None, headers: dict | None = None,
+                   limits: list | tuple | None = None) -> str:
+        """Start another handler without waiting for it, now or after ``delay`` seconds. Returns its id."""
+        spec = self._rt._spec(target)
+        name = f"{spec.service}.{spec.name}"
+        async with self._op():
+            idx, e = self._next("send", name)
+            if e is None:
+                self._check_pause()
+                inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers, parent_id=None,
+                                               limits=limits)
+                e = await self._put(idx, "send", name, "done", child=inv)
+            return e["value"]["id"]
+
+    async def attach(self, invocation_id: str) -> Handle:
+        """A handle on an invocation that already exists, to await its result."""
+        async with self._op():
+            idx, e = self._next("attach", invocation_id)
+            if e is None:
+                self._check_pause()
+                await self._put(idx, "attach", invocation_id, "pending",
+                                data={"child_id": invocation_id, "owned": False})
+            return Handle(self, idx, invocation_id, kind="attach")
+
+    async def signal(self, invocation_id: str, name: str, payload: Any = None) -> None:
+        """Send a signal to another invocation, exactly once."""
+        await self._signal_out(invocation_id, name, {"payload": _plain(payload, "the signal payload")})
+
+    async def resolve_callback(self, callback_id: str, value: Any = None) -> None:
+        inv_id, name = self._rt._parse_callback(callback_id)
+        await self._signal_out(inv_id, name, {"payload": _plain(value, "the callback value")})
+
+    async def reject_callback(self, callback_id: str, message: str = "rejected") -> None:
+        inv_id, name = self._rt._parse_callback(callback_id)
+        await self._signal_out(inv_id, name, {"error": Rejected(message).to_json()})
+
+    async def _signal_out(self, inv_id: str, name: str, body: dict) -> None:
+        async with self._op():
+            idx, e = self._next("signal_out", name)
+            if e is None:
+                self._check_pause()
+                await self._put(idx, "signal_out", name, "done", data={"to": inv_id},
+                                signal={"to": inv_id, "name": name, **body})
+
+    # ------------------------------------------------------------- promises
+
+    def _need_key(self) -> None:
+        if self.key is None:
+            raise TerminalError("promises belong to a workflow key", code="no_key")
+
+    async def promise_future(self, name: str) -> PromiseFuture:
+        """A future for a named promise of this workflow key. Any handler of the same key can settle it."""
+        self._need_key()
+        async with self._op():
+            idx, e = self._next("promise", name)
+            if e is None:
+                self._check_pause()
+                await self._put(idx, "promise", name, "pending")
+            return PromiseFuture(self, idx, name)
+
+    async def promise(self, name: str) -> Any:
+        """Wait for a named promise and return its value. Raises ``Rejected`` if it was rejected."""
+        return await (await self.promise_future(name))
+
+    async def resolve_promise(self, name: str, value: Any = None) -> None:
+        await self._settle_promise(name, _plain(value, f"promise '{name}'"), None)
+
+    async def reject_promise(self, name: str, message: str = "rejected") -> None:
+        await self._settle_promise(name, None, Rejected(message).to_json())
+
+    async def _settle_promise(self, name: str, value: Any, error: dict | None) -> None:
+        self._need_key()
+        async with self._op():
+            idx, e = self._next("promise_settle", name)
+            if e is None:
+                self._check_pause()
+                ok = await self._db(self._store.resolve_promise, self.service, self.key, name, value, error,
+                                    self._now(), f"{self.invocation_id}:{idx}")
+                e = await self._put(idx, "promise_settle", name, "done", value={"ok": ok})
+            if not e["value"]["ok"]:
+                raise TerminalError(f"promise '{name}' was already settled", code="already_settled")
+
+    async def peek_promise(self, name: str) -> tuple[bool, Any]:
+        """Look at a promise without waiting: (settled, value). A rejected promise raises."""
+        self._need_key()
+        async with self._op():
+            idx, e = self._next("promise_peek", name)
+            if e is None:
+                self._check_pause()
+                found = await self._db(self._store.peek_promise, self.service, self.key, name)
+                e = await self._put(idx, "promise_peek", name, "done", value={"found": found})
+            found = e["value"]["found"]
+            if found is None:
+                return False, None
+            if found.get("error"):
+                raise TerminalError.from_json(found["error"])
+            return True, found.get("value")
