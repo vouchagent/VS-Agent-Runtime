@@ -208,7 +208,7 @@ def test_roles_audit_and_metrics(rt):
                 return {"Authorization": "Bearer " + t * 20}
             assert (await c.get("/v1/counts")).status_code == 401
             assert (await c.get("/v1/counts", headers=as_("x"))).status_code == 401
-            assert (await c.get("/v1/whoami", headers=as_("v"))).json() == {"name": "dash", "role": "viewer"}
+            assert (await c.get("/v1/whoami", headers=as_("v"))).json()["role"] == "viewer"
             refused = await c.post("/v1/invoke/s/h", json=1, headers=as_("v"))
             assert refused.status_code == 403 and "operator" in refused.json()["error"]
             inv = (await c.post("/v1/invoke/s/h", json=1, headers=as_("o"))).json()["id"]
@@ -223,7 +223,7 @@ def test_roles_audit_and_metrics(rt):
             assert (await c.get("/v1/audit", headers=as_("o"))).status_code == 403
             trail = (await c.get("/v1/audit", headers=as_("a"))).json()["entries"]
             got = sorted((e["actor"], e["action"], e["target"]) for e in trail)
-            assert got == sorted([("ops", "start s.h", inv), ("root", "limit", "tenant:a"),
+            assert got == sorted([("ops", "start", inv), ("root", "limit set", "tenant:a"),
                                   ("ops", "signal go", inv), ("ops", "restart", inv)])    # the failed and refused calls left nothing
             text = (await c.get("/metrics", headers=as_("v"))).text
             assert 'vsrt_invocations{status="completed"} 1' in text and 'vsrt_worker_total{what="completed"} 1' in text

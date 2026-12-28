@@ -25,10 +25,12 @@ from typing import Any, Awaitable, Callable
 
 from .errors import (Cancelled, InvocationFailed, NonDeterminismError, OutcomeUnknown, Rejected,
                      StepFailed, TerminalError, WaitTimeout, _Pause, _Retry, _Suspend)
+from . import tracing
 from .retry import RetryPolicy
 
 
 _CURRENT: ContextVar["Context | None"] = ContextVar("vsruntime_context", default=None)
+_STEP: ContextVar[tuple | None] = ContextVar("vsruntime_step", default=None)       # (name, tries so far)
 _IN_STEP: ContextVar[bool] = ContextVar("vsruntime_in_step", default=False)
 
 
@@ -259,10 +261,16 @@ class Context:
         self.invocation_id: str = row["id"]
         self.service: str = row["service"]
         self.handler: str = row["handler"]
-        self.key: str | None = row["obj_key"]
+        self.namespace: str = row.get("namespace") or "default"
+        self._skey: str | None = row["obj_key"]            # the key as stored, namespace in front
+        self.key: str | None = None if self._skey is None else self._skey.split("\x1f", 1)[-1]
         self.attempt: int = row["attempt"]
-        self.headers: dict = row.get("headers") or {}
-        self.idempotency_key: str | None = row.get("idempotency_key")
+        self.headers: dict = {k: v for k, v in (row.get("headers") or {}).items() if k != tracing.HEADER}
+        idem = row.get("idempotency_key")
+        self.idempotency_key: str | None = None if idem is None else idem.split("\x1f", 1)[-1]
+        self._out: list[dict] = []                         # stream events not yet written
+        self._flushing: asyncio.Task | None = None
+        self._loop = asyncio.get_running_loop()
         self._parent_id: str | None = row.get("parent_id")
         self._entries: dict[int, dict] = {e["idx"]: e for e in journal}
         self._cursor = 0
@@ -395,7 +403,13 @@ class Context:
                     data["started"] = True
                     await self._put(idx, "step", name, "pending", data=data)
                 try:
-                    result = await self._invoke(fn, args, kwargs, timeout)
+                    mark = _STEP.set((name, data.get("attempts", 0)))
+                    try:
+                        with tracing.step_span(name, idx, data.get("attempts", 0)):
+                            result = await self._invoke(fn, args, kwargs, timeout)
+                    finally:
+                        _STEP.reset(mark)
+                        await self._flush()
                     value = _plain(encode(result) if encode else result, f"the result of step '{name}'")
                 except OutcomeUnknown:
                     data["started"] = True
@@ -425,6 +439,75 @@ class Context:
         finally:
             self._inflight.discard(running)
             running.set_result(None)
+
+    # ------------------------------------------------------------- streaming
+
+    def emit(self, data: Any) -> None:
+        """Send something to whoever is watching this invocation, now.
+
+        Use it for partial output: the words of a model's answer as they
+        arrive, progress, intermediate results. Watchers read it with
+        ``runtime.stream(id)`` or ``GET /v1/invocations/{id}/stream``.
+
+        It is an ordinary function and may be called anywhere, inside a step
+        included. A stream is a live view and not part of the journal: a step
+        that is tried again sends its events again, marked with the step's
+        name and the number of the try, so a watcher can drop the earlier
+        ones. Outside a step, nothing is sent while the handler is replaying.
+        """
+        data = _plain(data, "a stream event")
+        step = _STEP.get()
+        if step is None and self.replaying:
+            return
+        item = {"step": step[0] if step else None, "attempt": step[1] if step else 0, "data": data}
+        try:
+            on_loop = asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            self._queue(item)
+        else:                                   # called from a step that runs in a thread
+            self._loop.call_soon_threadsafe(self._queue, item)
+
+    def _queue(self, item: dict) -> None:
+        self._out.append(item)
+        if self._flushing is None or self._flushing.done():
+            self._flushing = self._loop.create_task(self._flush_soon())
+
+    async def _flush_soon(self) -> None:
+        await asyncio.sleep(0.05)               # gather what arrives close together into one write
+        try:
+            await self._write_out()
+        except Exception:
+            pass                                # the stream is best effort; the journal is what counts
+
+    async def _write_out(self) -> None:
+        while self._out:
+            items, self._out = self._out, []
+            await self._db(self._store.stream_write, self.invocation_id, self._epoch, items, self._now())
+
+    async def _flush(self) -> None:
+        """Write out what has been emitted so far."""
+        await asyncio.sleep(0)                  # let events handed over from threads arrive
+        try:
+            await self._write_out()
+        except Exception:
+            pass
+
+    def record_usage(self, model: str | None = None, *, input_tokens: int = 0, output_tokens: int = 0,
+                     cost: float | None = None) -> None:
+        """Note what a model call used. Call it inside the step that made the
+        call, so it is counted when the call really happens and not again on a
+        replay. The counts go on the step's trace span and into the worker's
+        metrics; with prices set on the runtime, so does the cost."""
+        if cost is None and model in self._rt.prices:
+            price_in, price_out = self._rt.prices[model]
+            cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000
+        tracing.usage(model, input_tokens, output_tokens, cost)
+        self._worker.count("tokens_in", int(input_tokens))
+        self._worker.count("tokens_out", int(output_tokens))
+        if cost is not None:
+            self._worker.cost += cost
 
     async def _drain(self) -> None:
         """Wait for steps that are still running in other tasks."""
@@ -525,7 +608,7 @@ class Context:
                 signals=[f.name for f in pending if isinstance(f, SignalFuture)],
                 children=children,
                 promises=[f.name for f in pending if isinstance(f, PromiseFuture)],
-                key=(self.service, self.key) if self.key is not None else None,
+                key=(self.service, self._skey) if self._skey is not None else None,
             )
             if parked:
                 raise _Suspend()
@@ -601,14 +684,14 @@ class Context:
                     idempotency_key: str | None = None, headers: dict | None = None,
                     limits: list | tuple | None = None) -> Handle:
         """Start another handler and return a handle to await later. Use it to run several calls side by side."""
-        spec = self._rt._spec(target)
+        spec = await self._rt._resolve(target)
         name = f"{spec.service}.{spec.name}"
         async with self._op():
             idx, e = self._next("call", name)
             if e is None:
                 self._check_pause()
                 inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers,
-                                               parent_id=self.invocation_id, limits=limits)
+                                               parent_id=self.invocation_id, limits=limits, namespace=self.namespace)
                 await self._put(idx, "call", name, "pending", child=inv)
             return Handle(self, idx, name)
 
@@ -623,14 +706,14 @@ class Context:
                    idempotency_key: str | None = None, headers: dict | None = None,
                    limits: list | tuple | None = None) -> str:
         """Start another handler without waiting for it, now or after ``delay`` seconds. Returns its id."""
-        spec = self._rt._spec(target)
+        spec = await self._rt._resolve(target)
         name = f"{spec.service}.{spec.name}"
         async with self._op():
             idx, e = self._next("send", name)
             if e is None:
                 self._check_pause()
                 inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers, parent_id=None,
-                                               limits=limits)
+                                               limits=limits, namespace=self.namespace)
                 e = await self._put(idx, "send", name, "done", child=inv)
             return e["value"]["id"]
 
@@ -696,7 +779,7 @@ class Context:
             idx, e = self._next("promise_settle", name)
             if e is None:
                 self._check_pause()
-                ok = await self._db(self._store.resolve_promise, self.service, self.key, name, value, error,
+                ok = await self._db(self._store.resolve_promise, self.service, self._skey, name, value, error,
                                     self._now(), f"{self.invocation_id}:{idx}")
                 e = await self._put(idx, "promise_settle", name, "done", value={"ok": ok})
             if not e["value"]["ok"]:
@@ -709,7 +792,7 @@ class Context:
             idx, e = self._next("promise_peek", name)
             if e is None:
                 self._check_pause()
-                found = await self._db(self._store.peek_promise, self.service, self.key, name)
+                found = await self._db(self._store.peek_promise, self.service, self._skey, name)
                 e = await self._put(idx, "promise_peek", name, "done", value={"found": found})
             found = e["value"]["found"]
             if found is None:

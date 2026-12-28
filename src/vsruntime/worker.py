@@ -8,6 +8,7 @@ import socket
 import uuid
 from functools import partial
 
+from . import tracing
 from .context import _CURRENT, Context, _plain
 from .errors import (Cancelled, LeaseLost, NonDeterminismError, TerminalError, _Pause, _Retry, _Suspend)
 from .retry import RetryPolicy
@@ -34,7 +35,8 @@ class Worker:
 
     def __init__(self, runtime, *, concurrency: int = 20, poll_interval: float = 0.2,
                  lease_seconds: float = 30.0, step_retry: RetryPolicy | None = None,
-                 inline_wait: float = 1.0, recheck_interval: float = 2.0, worker_id: str | None = None):
+                 inline_wait: float = 1.0, recheck_interval: float = 2.0, worker_id: str | None = None,
+                 namespaces: list[str] | None = None, upkeep_interval: float = 1.0):
         self.runtime = runtime
         self.concurrency = concurrency
         self.poll_interval = poll_interval
@@ -42,6 +44,12 @@ class Worker:
         self.step_retry = step_retry or RetryPolicy()
         self.inline_wait = inline_wait
         self.recheck_interval = recheck_interval
+        #: Only these namespaces' invocations are run; None runs them all.
+        self.namespaces = namespaces
+        self.upkeep_interval = upkeep_interval
+        #: What model calls recorded with ``ctx.record_usage`` have cost.
+        self.cost = 0.0
+        self._chores: asyncio.Task | None = None
         self.id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._running: dict[str, tuple[asyncio.Task, list]] = {}
         self._lost: set[str] = set()
@@ -71,6 +79,7 @@ class Worker:
         self.runtime._workers.append(self)
         self._main = asyncio.create_task(self._loop(), name=f"vsrt-worker-{self.id}")
         self._beat = asyncio.create_task(self._heartbeat(), name=f"vsrt-heartbeat-{self.id}")
+        self._chores = asyncio.create_task(self._upkeep(), name=f"vsrt-upkeep-{self.id}")
         return self
 
     async def stop(self, *, abandon: bool = False) -> None:
@@ -82,13 +91,13 @@ class Worker:
         if self in self.runtime._workers:
             self.runtime._workers.remove(self)
         self.poke()
-        for task in (self._main, self._beat):
+        for task in (self._main, self._beat, self._chores):
             if task is not None:
                 task.cancel()
         tasks = [t for t, _ in self._running.values()]
         for t in tasks:
             t.cancel()
-        await asyncio.gather(*tasks, *(t for t in (self._main, self._beat) if t), return_exceptions=True)
+        await asyncio.gather(*tasks, *(t for t in (self._main, self._beat, self._chores) if t), return_exceptions=True)
         self._running.clear()
 
     async def run(self) -> None:
@@ -116,7 +125,9 @@ class Worker:
             try:
                 free = self.concurrency - len(self._running)
                 if free > 0:
-                    rows = await self._db(store.claim, self.id, self.runtime.clock(), self.lease_seconds, free)
+                    rows = await self._db(store.claim, self.id, self.runtime.clock(), self.lease_seconds, free,
+                                          services=sorted({s for s, _ in self.runtime._versions}),
+                                          namespaces=self.namespaces)
                     for row in rows:
                         self._start(row)
             except asyncio.CancelledError:
@@ -129,6 +140,22 @@ class Worker:
                 await asyncio.wait_for(self._wakeup.wait(), self.poll_interval)
             except asyncio.TimeoutError:
                 pass
+
+    async def _upkeep(self) -> None:
+        """Schedules, alerts and clean-up. Every worker does this; the store makes sure each thing happens once."""
+        rt, ticks = self.runtime, 0
+        while not self._stopping:
+            await asyncio.sleep(self.upkeep_interval)
+            ticks += 1
+            for job in (rt._fire_schedules, rt._send_alerts, rt._upkeep if ticks % 30 == 1 else None):
+                if job is None:
+                    continue
+                try:
+                    await job()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("worker %s: upkeep failed (%s)", self.id, job.__name__)
 
     def _start(self, row: dict) -> None:
         holder: list = [None]
@@ -206,33 +233,43 @@ class Worker:
                 await finish("cancelled", error=Cancelled("cancelled before it started").to_json())
                 return
             token = _CURRENT.set(ctx)
+            tracing_span = tracing.run_span(row)
+            span = tracing_span.__enter__()
             try:
                 try:
                     result = _plain(await spec.fn(ctx, row["input"]), "the handler's result")
                 finally:
                     if not self._stopping:
                         await ctx._drain()       # steps still running in other tasks record their results first
+                        await ctx._flush()
                     ctx._released = True
+                tracing.end_run(span, "completed")
             except _Suspend:
                 self.count("parked")
+                tracing.end_run(span, "parked")
                 return
             except _Retry as r:
                 self.count("retried")
+                tracing.end_run(span, "retrying", r.error)
                 await self._db(store.requeue, inv_id, epoch, now() + r.delay, now(),
                                error={"code": "retrying", "message": r.error, "data": None})
                 return
             except _Pause as p:
-                if not p.stored:
-                    await self._db(store.pause_running, inv_id, epoch, p.reason, now())
+                tracing.end_run(span, "paused")
+                if not p.stored:      # an operator asked for it: nobody needs telling
+                    await self._db(store.pause_running, inv_id, epoch, p.reason, now(), alert=False)
                 return
             except Cancelled as exc:
+                tracing.end_run(span, "cancelled")
                 await finish("cancelled", error=exc.to_json())
                 return
             except TerminalError as exc:
+                tracing.end_run(span, "failed", exc.message)
                 await finish("failed", error=exc.to_json())
                 self.count("failed")
                 return
             except NonDeterminismError as exc:
+                tracing.end_run(span, "failed", "the handler's code changed")
                 log.error("%s", exc)
                 await finish("failed", error={"code": "non_deterministic", "message": str(exc), "data": None})
                 return
@@ -243,6 +280,7 @@ class Worker:
                 error = {"code": "error", "message": repr(exc)[:1000], "data": None}
                 log.warning("invocation %s (%s.%s) failed, try %d: %r", inv_id, row["service"], row["handler"],
                             failures, exc)
+                tracing.end_run(span, "retrying" if spec.retry.allows(failures, exc) else "failed", error["message"])
                 if spec.retry.allows(failures, exc):
                     self.count("retried")
                     await self._db(store.requeue, inv_id, epoch, now() + spec.retry.delay(failures), now(),
@@ -251,6 +289,7 @@ class Worker:
                     await self._give_up(spec, inv_id, epoch, parent, failures, error)
                 return
             finally:
+                tracing_span.__exit__(None, None, None)
                 _CURRENT.reset(token)
             await finish("completed", result=result)
             self.count("completed")

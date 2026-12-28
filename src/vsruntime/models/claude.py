@@ -54,7 +54,10 @@ def claude(client: Any, model: str = "claude-opus-5-5", *, max_tokens: int = 160
     if any(word in type(client).__name__ for word in _NO_SERVER_FALLBACK):
         fallbacks = None
 
-    async def call(messages: list[dict], tools: list[dict]) -> dict:
+    live = type(client).__name__.startswith("Async")      # words can be passed on as they arrive
+
+    async def call(messages: list[dict], tools: list[dict], on_text=None) -> dict:
+        """``on_text``, if given, is called with each piece of text as the model writes it."""
         system, history = to_request(messages)
         request = dict(model=model, max_tokens=max_tokens, **params)
         if system:
@@ -64,14 +67,24 @@ def claude(client: Any, model: str = "claude-opus-5-5", *, max_tokens: int = 160
                                  "input_schema": t.get("parameters") or {"type": "object", "properties": {}}}
                                 for t in tools]
         if fallbacks is not None:
-            create = client.beta.messages.create
+            create, open_stream = client.beta.messages.create, client.beta.messages.stream
             request["betas"] = [*request.get("betas", []), _FALLBACK_BETA]
             request["fallbacks"] = fallbacks
         else:
-            create = client.messages.create
+            create, open_stream = client.messages.create, client.messages.stream
         blocks: list[dict] = []
         for _ in range(8):
-            response = await invoke(create, messages=history, **request)
+            if on_text is not None and live:
+                async with open_stream(messages=history, **request) as stream:
+                    async for text in stream.text_stream:
+                        on_text(text)
+                    response = await stream.get_final_message()
+            else:
+                response = await invoke(create, messages=history, **request)
+                if on_text is not None:
+                    for b in response.content:
+                        if getattr(b, "type", None) == "text" and b.text:
+                            on_text(b.text)
             blocks = [dump(b) for b in response.content]
             if response.stop_reason != "pause_turn":
                 break

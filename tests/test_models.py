@@ -83,6 +83,56 @@ def _kind(path: str) -> str:
     return "anthropic"
 
 
+def _pieces(text: str) -> list[str]:
+    words = text.split(" ")
+    return [w + (" " if n < len(words) - 1 else "") for n, w in enumerate(words)]
+
+
+def _sse(kind: str, reply: dict) -> str:
+    """The same reply as the provider would stream it, a few characters at a time."""
+    out = []
+
+    def ev(name, data):
+        out.append((f"event: {name}\n" if name else "") + f"data: {json.dumps(data)}\n\n")
+
+    if kind == "anthropic":
+        ev("message_start", {"type": "message_start", "message": {**reply, "content": [], "stop_reason": None,
+                                                                 "usage": {"input_tokens": reply["usage"]["input_tokens"], "output_tokens": 0}}})
+        for i, b in enumerate(reply["content"]):
+            if b["type"] == "text":
+                ev("content_block_start", {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})
+                for piece in _pieces(b["text"]):
+                    ev("content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": piece}})
+            elif b["type"] == "tool_use":
+                ev("content_block_start", {"type": "content_block_start", "index": i, "content_block": {**b, "input": {}}})
+                ev("content_block_delta", {"type": "content_block_delta", "index": i,
+                                           "delta": {"type": "input_json_delta", "partial_json": json.dumps(b["input"])}})
+            else:
+                ev("content_block_start", {"type": "content_block_start", "index": i, "content_block": {**b, "signature": ""}})
+                ev("content_block_delta", {"type": "content_block_delta", "index": i,
+                                           "delta": {"type": "signature_delta", "signature": b["signature"]}})
+            ev("content_block_stop", {"type": "content_block_stop", "index": i})
+        ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": reply["stop_reason"], "stop_sequence": None},
+                             "usage": {"output_tokens": reply["usage"]["output_tokens"]}})
+        ev("message_stop", {"type": "message_stop"})
+        return "".join(out)
+    base = {"id": reply["id"], "object": "chat.completion.chunk", "created": 1, "model": reply["model"]}
+    choice = reply["choices"][0]
+    msg = choice["message"]
+    for piece in _pieces(msg.get("content") or ""):
+        ev(None, {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": piece}, "finish_reason": None}]})
+    for i, c in enumerate(msg.get("tool_calls") or []):
+        ev(None, {**base, "choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [
+            {"index": i, "id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": ""}}]}}]})
+        args = c["function"]["arguments"]
+        for part in (args[:5], args[5:]):
+            ev(None, {**base, "choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [
+                {"index": i, "function": {"arguments": part}}]}}]})
+    ev(None, {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}]})
+    ev(None, {**base, "choices": [], "usage": reply["usage"]})
+    return "".join(out) + "data: [DONE]\n\n"
+
+
 @pytest.fixture
 def provider():
     seen = []
@@ -93,6 +143,14 @@ def provider():
             kind = _kind(self.path)
             n = sum(1 for s in seen if s["kind"] == kind)
             seen.append({"kind": kind, "path": self.path, "body": body, "headers": dict(self.headers)})
+            if body.get("stream"):
+                data = _sse(kind, REPLIES[kind][min(n, 1)]).encode()
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             data = json.dumps(REPLIES[kind][min(n, 1)]).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
@@ -287,3 +345,56 @@ def test_durable_step_makes_any_framework_loop_durable():
     run(main())
     rt.close()
     assert calls == {"model": 2, "tool": 2, "send": 1}       # tool: once in the handler, once outside it
+
+
+def _streamed(model, prices=None):
+    """Run the loop with stream=True; return (result, text events, other event types, the worker)."""
+    rt = Runtime("sqlite://", prices=prices)
+    tools = [Tool("lookup", lambda customer: {"customer": customer, "overdue": 3}, "Find a customer's overdue invoices",
+                  {"type": "object", "properties": {"customer": {"type": "string"}}, "required": ["customer"]})]
+
+    @rt.service("agents").handler()
+    async def chase(ctx, question):
+        return await run_agent(ctx, model=model, tools=tools, messages=[{"role": "user", "content": question}], stream=True)
+
+    async def main():
+        w = worker(rt)
+        async with w:
+            inv = await rt.submit(chase, "What does Acme owe?")
+            events = [e["data"] async for e in rt.stream(inv)]
+            return await rt.result(inv, 20), events, w
+    out, events, w = run(main())
+    rt.close()
+    assert out["output"] == TEXT
+    return out, [e["text"] for e in events if e["type"] == "text"], [e["type"] for e in events if e["type"] != "text"], w
+
+
+def test_the_models_words_are_streamed_as_they_arrive(provider):
+    anthropic = pytest.importorskip("anthropic")
+    openai = pytest.importorskip("openai")
+    from vsruntime.models import bedrock_converse, claude, openai_chat
+    url, seen = provider
+    words = _pieces(TEXT)
+
+    out, text, other, w = _streamed(claude(anthropic.AsyncAnthropic(api_key="test", base_url=url, max_retries=0)),
+                                    prices={"claude-opus-5-5": (5.0, 25.0)})
+    assert text == words and other == ["tool_call", "tool_result", "done"]          # piece by piece, in order
+    assert all(s["body"].get("stream") for s in seen) and out["messages"][1]["raw"]["content"][0]["signature"] == "sig1"
+    assert (w.counters["tokens_in"], w.counters["tokens_out"]) == (30, 13)          # 10+20 in, 5+8 out
+    assert abs(w.cost - (30 * 5.0 + 13 * 25.0) / 1_000_000) < 1e-12
+
+    seen.clear()
+    out, text, other, w = _streamed(openai_chat(openai.AsyncOpenAI(api_key="test", base_url=url + "/v1", max_retries=0), "m"))
+    assert text == words and other == ["tool_call", "tool_result", "done"]
+    assert seen[0]["body"]["stream_options"] == {"include_usage": True}
+    assert out["messages"][1]["tool_calls"] == [{"id": "call_1", "name": "lookup", "arguments": ARGS}]
+    assert (w.counters["tokens_in"], w.counters["tokens_out"]) == (2, 2)
+
+    # A blocking client, and an adapter with no streaming of its own, give each turn's text whole.
+    _, text, _, _ = _streamed(claude(anthropic.Anthropic(api_key="test", base_url=url, max_retries=0)))
+    assert text == [TEXT]
+    boto3 = pytest.importorskip("boto3")
+    client = boto3.client("bedrock-runtime", region_name="us-east-1", endpoint_url=url, aws_access_key_id="x",
+                          aws_secret_access_key="x")
+    _, text, _, _ = _streamed(bedrock_converse(client, "some.model"))
+    assert text == [TEXT]

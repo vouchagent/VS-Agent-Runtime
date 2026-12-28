@@ -7,6 +7,7 @@ finished model calls and tool calls are read back from the journal.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Awaitable, Callable
@@ -41,13 +42,29 @@ class Tool:
                 "parameters": self.parameters or {"type": "object", "properties": {}}}
 
 
+def usage_counts(usage: Any) -> tuple[int, int]:
+    """(input tokens, output tokens) from a provider's usage record, whichever names it uses."""
+    if not isinstance(usage, dict):
+        return 0, 0
+
+    def first(*names: str) -> int:
+        for n in names:
+            if isinstance(usage.get(n), (int, float)):
+                return int(usage[n])
+        return 0
+
+    return (first("input_tokens", "prompt_tokens", "inputTokens", "prompt_token_count"),
+            first("output_tokens", "completion_tokens", "outputTokens", "candidates_token_count"))
+
+
 def approval_signal(call_id: str) -> str:
     return f"approve:{call_id}"
 
 
 async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: list[dict],
                     max_turns: int = 10, approval_timeout: float | None = None,
-                    model_retry: RetryPolicy | None = None, parallel_tools: bool = True) -> dict:
+                    model_retry: RetryPolicy | None = None, parallel_tools: bool = True,
+                    stream: bool = False) -> dict:
     """Run the loop inside a handler until the model stops asking for tools.
 
     ``model`` is one of ``vsruntime.models`` (Claude, OpenAI, Bedrock, Gemini)
@@ -58,20 +75,48 @@ async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: 
     the model can choose what to do next. When the model asks for several
     tools in one turn they run at the same time, unless one of them needs
     approval or ``parallel_tools`` is False.
+
+    ``stream=True`` sends what happens to whoever is watching the invocation
+    (``runtime.stream``): ``{"type": "text", "text": ...}`` for the model's
+    words, ``tool_call``, ``tool_result`` and ``done``. With the Claude and
+    OpenAI Chat adapters on an async client the words arrive as the model
+    writes them; with the other adapters each turn's text arrives whole.
+
+    Each model call's token counts are recorded (``ctx.record_usage``) for
+    tracing and metrics.
     """
+    takes_text = "on_text" in inspect.signature(model).parameters
+
+    async def ask(messages: list, specs: list) -> dict:
+        live = stream and takes_text
+        if live:
+            reply = await model(messages, specs, on_text=lambda text: ctx.emit({"type": "text", "text": text}))
+        else:
+            reply = await model(messages, specs)
+        if stream and not live and reply.get("content"):
+            ctx.emit({"type": "text", "text": reply["content"]})
+        tokens_in, tokens_out = usage_counts(reply.get("usage"))
+        ctx.record_usage(reply.get("model"), input_tokens=tokens_in, output_tokens=tokens_out)
+        return reply
+
     by_name = {t.name: t for t in tools}
     specs = [t.spec() for t in tools]
     messages = list(messages)
     usage = []
     for turn in range(max_turns):
-        reply = await ctx.step(f"model:{turn}", model, messages, specs, retry=model_retry)
+        reply = await ctx.step(f"model:{turn}", ask, messages, specs, retry=model_retry)
         calls = reply.get("tool_calls") or []
         said = {"role": "assistant", "content": reply.get("content"), "tool_calls": calls}
         if reply.get("raw"):
             said["raw"] = reply["raw"]      # the provider's own blocks, sent back unchanged next turn
         messages.append(said)
         usage.append(reply.get("usage"))
+        if stream:
+            for call in calls:
+                ctx.emit({"type": "tool_call", "id": call["id"], "name": call["name"], "arguments": call.get("arguments")})
         if not calls:
+            if stream:
+                ctx.emit({"type": "done", "turns": turn + 1})
             return {"output": reply.get("content"), "messages": messages, "turns": turn + 1, "usage": usage}
         if parallel_tools and len(calls) > 1 and not any(
                 by_name.get(c["name"]) and by_name[c["name"]].needs_approval for c in calls):
@@ -79,6 +124,8 @@ async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: 
         else:
             results = [await _use(ctx, by_name, call, approval_timeout) for call in calls]
         for call, result in zip(calls, results):
+            if stream:
+                ctx.emit({"type": "tool_result", "id": call["id"], "name": call["name"], "result": result})
             messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result})
     raise TerminalError(f"the agent did not finish within {max_turns} turns", code="max_turns")
 
