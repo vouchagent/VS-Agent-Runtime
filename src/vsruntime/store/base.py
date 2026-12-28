@@ -119,6 +119,39 @@ SCHEMA = [
     )""",
 ]
 
+# Changes to the tables since the first release, in order. A database is brought
+# up to date under a lock the first time a runtime opens it; each number is
+# applied once.
+_DUE = ("(CASE i.status WHEN 'ready' THEN i.next_run_at WHEN 'suspended' THEN i.wake_at "
+        "WHEN 'running' THEN i.lease_expires_at END)")
+MIGRATIONS: dict[int, list[str]] = {
+    2: [
+        "ALTER TABLE vsrt_invocations ADD COLUMN handler_version TEXT",
+        "DROP INDEX IF EXISTS vsrt_inv_due",
+        # Only work that can come due is indexed, by the time it comes due, so
+        # finding it costs the same however many invocations have ended or are parked for good.
+        "CREATE INDEX IF NOT EXISTS vsrt_inv_claim ON vsrt_invocations "
+        "((CASE status WHEN 'ready' THEN next_run_at WHEN 'suspended' THEN wake_at "
+        "WHEN 'running' THEN lease_expires_at END), id) WHERE status IN ('ready','suspended','running')",
+        "CREATE INDEX IF NOT EXISTS vsrt_inv_owner ON vsrt_invocations (lease_owner) WHERE status='running'",
+        "CREATE INDEX IF NOT EXISTS vsrt_inv_recent ON vsrt_invocations (created_at)",
+        "CREATE INDEX IF NOT EXISTS vsrt_inv_status ON vsrt_invocations (status, created_at)",
+        "CREATE INDEX IF NOT EXISTS vsrt_inv_ended ON vsrt_invocations (completed_at) WHERE completed_at IS NOT NULL",
+        """CREATE TABLE IF NOT EXISTS vsrt_audit (
+            id TEXT PRIMARY KEY,
+            at DOUBLE PRECISION NOT NULL,
+            actor TEXT NOT NULL,
+            role TEXT,
+            action TEXT NOT NULL,
+            target TEXT,
+            detail TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS vsrt_audit_at ON vsrt_audit (at)",
+        "CREATE INDEX IF NOT EXISTS vsrt_audit_target ON vsrt_audit (target, at)",
+    ],
+}
+SCHEMA_VERSION = max(MIGRATIONS)
+
 _JSON_INV = ("input", "headers", "result", "error", "limits")
 _JSON_ENTRY = ("data", "value", "error")
 
@@ -186,8 +219,21 @@ class SqlStore:
             self._schema_lock(t)
             for stmt in SCHEMA:
                 t.x(stmt)
-            if not t.q("SELECT v FROM vsrt_meta WHERE k='schema_version'"):
+            rows = t.q("SELECT v FROM vsrt_meta WHERE k='schema_version'")
+            if not rows:
                 t.x("INSERT INTO vsrt_meta (k, v) VALUES ('schema_version', '1')")
+            have = int(rows[0]["v"]) if rows else 1
+            if have > SCHEMA_VERSION:
+                raise RuntimeError(f"this database was made by a newer version of the runtime "
+                                   f"(schema {have}; this code knows {SCHEMA_VERSION}); upgrade the package")
+            for number in sorted(n for n in MIGRATIONS if n > have):
+                for stmt in MIGRATIONS[number]:
+                    t.x(stmt)
+                t.x("UPDATE vsrt_meta SET v=? WHERE k='schema_version'", (str(number),))
+
+    def schema_version(self) -> int:
+        with self._tx() as t:
+            return int(t.q("SELECT v FROM vsrt_meta WHERE k='schema_version'")[0]["v"])
 
     # --------------------------------------------------------------- helpers
 
@@ -218,12 +264,12 @@ class SqlStore:
         n = t.x(
             """INSERT INTO vsrt_invocations
                (id, service, handler, obj_key, exclusive, status, input, headers, idempotency_key, limits,
-                parent_id, order_at, next_run_at, created_at, updated_at)
-               VALUES (?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                parent_id, order_at, next_run_at, created_at, updated_at, handler_version)
+               VALUES (?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
             (
                 inv["id"], inv["service"], inv["handler"], inv.get("obj_key"), int(bool(inv.get("exclusive"))),
                 _dumps(inv.get("input")), _dumps(inv.get("headers")), idem, _dumps(inv.get("limits") or None),
-                inv.get("parent_id"), run_at, run_at, now, now,
+                inv.get("parent_id"), run_at, run_at, now, now, inv.get("version"),
             ),
         )
         if n:
@@ -291,7 +337,7 @@ class SqlStore:
             spent: set[str] = set()      # scopes that have used up their starts for now
             seen: dict = {}
             for _ in range(4):
-                extra, params = "", [now, now, now]
+                extra, params = "", [now]
                 if full:
                     extra += (" AND (i.status='running' OR NOT EXISTS (SELECT 1 FROM vsrt_inv_scopes s "
                               f"WHERE s.invocation_id=i.id AND s.scope IN ({','.join('?' * len(full))})))")
@@ -302,15 +348,13 @@ class SqlStore:
                     params += sorted(spent)
                 rows = t.q(
                     f"""SELECT i.* FROM vsrt_invocations i
-                        WHERE ((i.status='ready' AND i.next_run_at<=?)
-                            OR (i.status='suspended' AND i.wake_at IS NOT NULL AND i.wake_at<=?)
-                            OR (i.status='running' AND i.lease_expires_at<?))
+                        WHERE i.status IN ('ready','suspended','running') AND {_DUE}<=?
                           AND (i.exclusive=0 OR NOT EXISTS (
                                 SELECT 1 FROM vsrt_invocations o
                                 WHERE o.service=i.service AND o.obj_key=i.obj_key AND o.exclusive=1
                                   AND o.status NOT IN {_TERMINAL_SQL}
                                   AND (o.order_at<i.order_at OR (o.order_at=i.order_at AND o.id<i.id)))){extra}
-                        ORDER BY i.order_at, i.id LIMIT ?{self.claim_lock}""",
+                        ORDER BY {_DUE}, i.id LIMIT ?{self.claim_lock}""",
                     (*params, fetch),
                 )
                 blocked = False
@@ -392,6 +436,25 @@ class SqlStore:
                 raise LeaseLost(inv_id)
             row = t.q("SELECT cancel_requested, pause_requested FROM vsrt_invocations WHERE id=?", (inv_id,))[0]
             return self._flags(row)
+
+    def heartbeat_all(self, worker_id: str, now: float, lease: float) -> dict:
+        """Extend every lease this worker holds, in one transaction.
+
+        Returns ``{invocation id: (epoch, flags)}`` for what it still holds; an
+        invocation missing from it, or with another epoch, has been taken over.
+        """
+        with self._tx() as t:
+            t.x("UPDATE vsrt_invocations SET lease_expires_at=? WHERE lease_owner=? AND status='running'",
+                (now + lease, worker_id))
+            rows = t.q("SELECT id, epoch, cancel_requested, pause_requested FROM vsrt_invocations "
+                       "WHERE lease_owner=? AND status='running'", (worker_id,))
+            return {r["id"]: (r["epoch"], self._flags(r)) for r in rows}
+
+    def pin_version(self, inv_id: str, epoch: int, version: str) -> None:
+        """Move an invocation that has not started onto another version of its handler."""
+        with self._tx() as t:
+            self._guard(t, inv_id, epoch)
+            t.x("UPDATE vsrt_invocations SET handler_version=? WHERE id=?", (version, inv_id))
 
     # --------------------------------------------------------------- journal
 
@@ -778,6 +841,25 @@ class SqlStore:
                        (service, key))
             return {r["name"]: _loads(r["value"]) for r in rows}
 
+    def audit(self, actor: str, role: str | None, action: str, target: str | None, detail: Any, now: float) -> None:
+        with self._tx() as t:
+            t.x("INSERT INTO vsrt_audit (id, at, actor, role, action, target, detail) VALUES (?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, now, actor, role, action, target, _dumps(detail)))
+
+    def audit_log(self, *, target: str | None = None, actor: str | None = None, limit: int = 100,
+                  offset: int = 0) -> list[dict]:
+        where, params = [], []
+        for col, val in (("target", target), ("actor", actor)):
+            if val is not None:
+                where.append(f"{col}=?")
+                params.append(val)
+        sql = "SELECT * FROM vsrt_audit" + (" WHERE " + " AND ".join(where) if where else "")
+        with self._tx() as t:
+            rows = t.q(sql + " ORDER BY at DESC, id LIMIT ? OFFSET ?", (*params, limit, offset))
+        for r in rows:
+            r["detail"] = _loads(r["detail"])
+        return rows
+
     def set_limit(self, scope: str, max_concurrent: int | None, rate_count: int | None,
                   rate_seconds: float | None) -> None:
         with self._tx() as t:
@@ -809,9 +891,15 @@ class SqlStore:
     def purge(self, before: float) -> int:
         """Remove ended invocations that finished before ``before``, with their
         journals and signals. Key state and promises are kept."""
-        with self._tx() as t:
-            pick = f"SELECT id FROM vsrt_invocations WHERE status IN {_TERMINAL_SQL} AND completed_at<?"
-            t.x(f"DELETE FROM vsrt_journal WHERE invocation_id IN ({pick})", (before,))
-            t.x(f"DELETE FROM vsrt_signals WHERE invocation_id IN ({pick})", (before,))
-            t.x(f"DELETE FROM vsrt_inv_scopes WHERE invocation_id IN ({pick})", (before,))
-            return t.x(f"DELETE FROM vsrt_invocations WHERE status IN {_TERMINAL_SQL} AND completed_at<?", (before,))
+        total = 0
+        while True:        # in batches, so a large clean-up never holds one long transaction
+            with self._tx() as t:
+                ids = [r["id"] for r in t.q(
+                    "SELECT id FROM vsrt_invocations WHERE completed_at IS NOT NULL AND completed_at<? LIMIT 500",
+                    (before,))]
+                if not ids:
+                    return total
+                marks = ",".join("?" * len(ids))
+                for table_ in ("vsrt_journal", "vsrt_signals", "vsrt_inv_scopes"):
+                    t.x(f"DELETE FROM {table_} WHERE invocation_id IN ({marks})", ids)
+                total += t.x(f"DELETE FROM vsrt_invocations WHERE id IN ({marks})", ids)

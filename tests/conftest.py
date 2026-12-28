@@ -7,7 +7,7 @@ from vsruntime import RetryPolicy, Runtime
 
 PG = os.environ.get("VSRT_TEST_POSTGRES_URL")
 TABLES = ["vsrt_invocations", "vsrt_journal", "vsrt_signals", "vsrt_state", "vsrt_promises", "vsrt_meta",
-          "vsrt_inv_scopes", "vsrt_limits", "vsrt_limit_starts"]
+          "vsrt_inv_scopes", "vsrt_limits", "vsrt_limit_starts", "vsrt_audit"]
 FAST = RetryPolicy(max_attempts=3, initial_delay=0.01, jitter=0)
 QUICK = RetryPolicy(max_attempts=3, initial_delay=0.02, max_delay=0.05, jitter=0)
 

@@ -13,7 +13,7 @@ from functools import partial
 from typing import Any, Callable
 
 from .context import _plain
-from .errors import InvocationFailed, NotFound, Rejected
+from .errors import Conflict, InvocationFailed, NotFound, Rejected
 from .retry import RetryPolicy
 from .store import TERMINAL, SqlStore, open_store
 
@@ -34,6 +34,7 @@ class HandlerSpec:
     retry: RetryPolicy = DEFAULT_INVOCATION_RETRY
     on_exhausted: str = "fail"  # fail | pause
     limits: tuple = ()
+    version: str = "1"
 
     @property
     def needs_key(self) -> bool:
@@ -41,6 +42,22 @@ class HandlerSpec:
 
 
 class _Group:
+    """Handlers are versioned. An invocation stays on the version it started on.
+
+    To change what a handler does while invocations are in flight, keep the
+    old function registered beside the new one::
+
+        @orders.handler("place", version="1", current=False)
+        async def place_v1(ctx, order): ...
+
+        @orders.handler("place", version="2")
+        async def place(ctx, order): ...
+
+    New invocations run version 2; those already started finish on version 1.
+    Delete the old function once none are left. For a small change inside one
+    handler, ``ctx.patched`` does the same without a second function.
+    """
+
     kind = "service"
 
     def __init__(self, runtime: "Runtime", name: str):
@@ -57,10 +74,18 @@ class _Group:
             raise TypeError(f"handler {self.name}.{name} must be an async function taking (ctx, input)")
         if options.get("on_exhausted", "fail") not in ("fail", "pause"):
             raise ValueError("on_exhausted must be 'fail' or 'pause'")
+        current = options.pop("current", True)
+        options["version"] = str(options.get("version", "1"))
         spec = HandlerSpec(service=self.name, name=name, kind=self.kind, fn=fn, **options)
-        if (self.name, name) in self.runtime._handlers:
-            raise ValueError(f"handler {self.name}.{name} is already registered")
-        self.runtime._handlers[(self.name, name)] = spec
+        versions = self.runtime._versions.setdefault((self.name, name), {})
+        if spec.version in versions:
+            raise ValueError(f"handler {self.name}.{name} version {spec.version} is already registered")
+        versions[spec.version] = spec
+        if current:
+            if (self.name, name) in self.runtime._handlers:
+                raise ValueError(f"handler {self.name}.{name} already has a current version; "
+                                 f"register the older one with current=False")
+            self.runtime._handlers[(self.name, name)] = spec
         fn.target = spec
         return fn
 
@@ -69,8 +94,9 @@ class Service(_Group):
     """Handlers with no key: any number run at once."""
 
     def handler(self, name: str | None = None, *, retry: RetryPolicy = DEFAULT_INVOCATION_RETRY,
-                on_exhausted: str = "fail", limits: tuple | list = ()):
-        return lambda fn: self._register(fn, name, retry=retry, on_exhausted=on_exhausted, limits=tuple(limits))
+                on_exhausted: str = "fail", limits: tuple | list = (), version: str = "1", current: bool = True):
+        return lambda fn: self._register(fn, name, retry=retry, on_exhausted=on_exhausted, limits=tuple(limits),
+                                         version=version, current=current)
 
 
 class Entity(_Group):
@@ -82,9 +108,10 @@ class Entity(_Group):
 
     def handler(self, name: str | None = None, *, shared: bool = False,
                 retry: RetryPolicy = DEFAULT_INVOCATION_RETRY, on_exhausted: str = "fail",
-                limits: tuple | list = ()):
+                limits: tuple | list = (), version: str = "1", current: bool = True):
         return lambda fn: self._register(fn, name, exclusive=not shared, writes_state=not shared,
-                                         retry=retry, on_exhausted=on_exhausted, limits=tuple(limits))
+                                         retry=retry, on_exhausted=on_exhausted, limits=tuple(limits),
+                                         version=version, current=current)
 
 
 class Workflow(_Group):
@@ -95,13 +122,15 @@ class Workflow(_Group):
     kind = "workflow"
 
     def run(self, *, retry: RetryPolicy = DEFAULT_INVOCATION_RETRY, on_exhausted: str = "fail",
-            limits: tuple | list = ()):
+            limits: tuple | list = (), version: str = "1", current: bool = True):
         return lambda fn: self._register(fn, "run", writes_state=True, is_run=True,
-                                         retry=retry, on_exhausted=on_exhausted, limits=tuple(limits))
+                                         retry=retry, on_exhausted=on_exhausted, limits=tuple(limits),
+                                         version=version, current=current)
 
     def handler(self, name: str | None = None, *, retry: RetryPolicy = DEFAULT_INVOCATION_RETRY,
-                on_exhausted: str = "fail", limits: tuple | list = ()):
-        return lambda fn: self._register(fn, name, retry=retry, on_exhausted=on_exhausted, limits=tuple(limits))
+                on_exhausted: str = "fail", limits: tuple | list = (), version: str = "1", current: bool = True):
+        return lambda fn: self._register(fn, name, retry=retry, on_exhausted=on_exhausted, limits=tuple(limits),
+                                         version=version, current=current)
 
 
 class Runtime:
@@ -113,10 +142,12 @@ class Runtime:
     starts a worker (``runtime.worker()``).
     """
 
-    def __init__(self, store: str | SqlStore = "sqlite://", *, clock: Callable[[], float] = time.time):
-        self.store: SqlStore = open_store(store) if isinstance(store, str) else store
+    def __init__(self, store: str | SqlStore = "sqlite://", *, clock: Callable[[], float] = time.time,
+                 pool_size: int | None = None):
+        self.store: SqlStore = open_store(store, pool_size=pool_size) if isinstance(store, str) else store
         self.clock = clock
         self._handlers: dict[tuple[str, str], HandlerSpec] = {}
+        self._versions: dict[tuple[str, str], dict[str, HandlerSpec]] = {}
         self._workers: list = []
         self._ready = False
         self._init_lock: asyncio.Lock | None = None
@@ -172,6 +203,7 @@ class Runtime:
             "headers": _plain(headers, "the headers") if headers else None,
             "idempotency_key": idempotency_key,
             "limits": self._scopes(spec, key, limits),
+            "version": spec.version,
             "parent_id": parent_id,
             "run_at": self.clock() + delay if delay else None,
         }
@@ -371,6 +403,26 @@ class Runtime:
         await self._db(self.store.resume, invocation_id, self.clock())
         self._poke()
 
+    async def restart(self, invocation_id: str) -> str:
+        """Start a new invocation with the same handler, key and input as one
+        that has ended, on the handler's current version. Returns the new id.
+
+        This is how to recover an invocation that failed because its code
+        changed under it. A workflow's run cannot be started again: it runs
+        once for each key.
+        """
+        row = await self.get(invocation_id)
+        if row["status"] not in TERMINAL:
+            raise Conflict(f"invocation {invocation_id} has not ended ({row['status']})")
+        spec = self._spec((row["service"], row["handler"]))
+        if spec.is_run:
+            raise Conflict("a workflow runs once for each key and cannot be started again")
+        inv = self._new_invocation(spec, row["input"], row["obj_key"], None, None, row.get("headers"), None)
+        inv["limits"] = row.get("limits") or inv["limits"]
+        inv_id, _ = await self._db(self.store.submit, inv, self.clock())
+        self._poke()
+        return inv_id
+
     async def resolve_step(self, invocation_id: str, entry: int, action: str, *, value: Any = None,
                            message: str = "") -> None:
         """Decide an at-most-once step whose outcome is unknown: 'complete'
@@ -401,6 +453,15 @@ class Runtime:
     async def get_state(self, service: str, key: str) -> dict:
         """The state kept for an entity or workflow key."""
         return await self._db(self.store.get_state, service, str(key))
+
+    async def audit(self, actor: str, action: str, target: str | None = None, *, role: str | None = None,
+                    detail: Any = None) -> None:
+        """Record who did what. The HTTP API calls this for every change it makes."""
+        await self._db(self.store.audit, actor, role, action, target, detail, self.clock())
+
+    async def audit_log(self, *, target: str | None = None, actor: str | None = None, limit: int = 100,
+                        offset: int = 0) -> list[dict]:
+        return await self._db(self.store.audit_log, target=target, actor=actor, limit=limit, offset=offset)
 
     async def purge(self, older_than: float) -> int:
         """Remove invocations that ended more than ``older_than`` seconds ago."""

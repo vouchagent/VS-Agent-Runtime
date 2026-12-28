@@ -7,8 +7,9 @@ journal recorded instead of acting again, until it reaches the first operation
 that has not happened yet.
 
 To wait for several things at once, create futures and pass them to
-``wait_any`` or ``wait_all``. Steps started side by side (for example with
-``asyncio.gather``) are run one after another, in a fixed order.
+``wait_any`` or ``wait_all``. Steps started side by side (with
+``asyncio.gather``) run at the same time; their places in the journal are
+fixed in the order they were started, so a replay reads them back the same.
 """
 from __future__ import annotations
 
@@ -267,6 +268,10 @@ class Context:
         self._cursor = 0
         self._callbacks = 0
         self._serial = asyncio.Lock()
+        self._inflight: set = set()
+        self._released = False       # set once this run has let go of the invocation
+        #: The version of the handler this invocation runs on.
+        self.version: str = spec.version
         self._cancel = bool(row["cancel_requested"])
         self._cancel_seen = any(e["status"] == "cancelled" for e in journal)
         self._pause = bool(row["pause_requested"])
@@ -296,14 +301,14 @@ class Context:
 
     @asynccontextmanager
     async def _op(self):
-        """One operation at a time, in the order they were asked for.
-
-        Tasks that use the context side by side are served first come, first
-        served, which is the same order on every replay.
-        """
+        """Operations take their place in the journal one at a time, in the
+        order they were asked for: first come, first served, which is the same
+        order on every replay."""
         if _IN_STEP.get():
             raise RuntimeError("code inside a step cannot use the context: a step is one action, "
                                "and what it does is not journaled piece by piece")
+        if self._released:
+            raise asyncio.CancelledError()      # a task left over from a run that has already let go
         async with self._serial:
             yield
 
@@ -314,7 +319,10 @@ class Context:
         if e is not None and (e["kind"] != kind or e["name"] != name):
             raise NonDeterminismError(
                 f"entry {idx} of {self.invocation_id}: the journal recorded {e['kind']} '{e['name']}' "
-                f"but the handler now asks for {kind} '{name}'"
+                f"but the handler (version {self.version}) now asks for {kind} '{name}'. The handler's code "
+                f"changed after this invocation started. Keep the old code registered under its version "
+                f"(current=False) beside the new one, or guard the change with ctx.patched(); to run this "
+                f"one again from the start on the new code, restart it."
             )
         return idx, e
 
@@ -376,6 +384,11 @@ class Context:
             if data.get("started"):
                 raise await self._unknown(name, idx)
             await self._gate(idx, "step", name, data)
+            running = asyncio.get_running_loop().create_future()
+            self._inflight.add(running)
+        # The step's place in the journal is now fixed, so the action itself runs
+        # outside the queue: steps started side by side run at the same time.
+        try:
             policy = retry or self._worker.step_retry
             while True:
                 if at_most_once:
@@ -407,7 +420,41 @@ class Context:
                     raise _Retry(delay, data["last_error"]) from None
                 else:
                     await self._put(idx, "step", name, "done", data=data, value=value)
+                    self._worker.count("steps")
                     return decode(value) if decode else value
+        finally:
+            self._inflight.discard(running)
+            running.set_result(None)
+
+    async def _drain(self) -> None:
+        """Wait for steps that are still running in other tasks."""
+        while self._inflight:
+            await asyncio.wait(list(self._inflight))
+
+    async def patched(self, name: str) -> bool:
+        """Guard a change to a handler so invocations already in flight keep their old path.
+
+            if await ctx.patched("fraud-check"):
+                await ctx.step("fraud check", check)      # new code
+            ...
+
+        An invocation that reaches this line for the first time takes the new
+        path and remembers it. One that had already passed this point before
+        the change was deployed gets False, every time it replays. Once no
+        invocation from before the change is left, the guard can be removed.
+        """
+        async with self._op():
+            e = self._entries.get(self._cursor)
+            if e is not None and e["kind"] == "patch" and e["name"] == name:
+                self._cursor += 1
+                return True
+            if e is not None:
+                return False              # replaying a journal written before this change
+            self._check_pause()
+            idx = self._cursor
+            self._cursor += 1
+            await self._put(idx, "patch", name, "done")
+            return True
 
     async def _unknown(self, name: str, idx: int) -> _Pause:
         reason = (f"step '{name}' (entry {idx}) was started but its outcome was not recorded; "
@@ -472,6 +519,7 @@ class Context:
                 # Nobody wakes us for an invocation we did not start: look again shortly.
                 recheck = now + self._worker.recheck_interval
                 wake = recheck if wake is None else min(wake, recheck)
+            await self._drain()         # let steps running in other tasks record their results first
             parked = await self._db(
                 self._store.suspend, self.invocation_id, self._epoch, wake, now,
                 signals=[f.name for f in pending if isinstance(f, SignalFuture)],

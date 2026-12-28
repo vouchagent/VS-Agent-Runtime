@@ -48,10 +48,16 @@ class Worker:
         self._wakeup: asyncio.Event | None = None
         self._stopping = False
         self._abandon = False
+        #: Running totals since this worker started, for metrics.
+        self.counters: dict[str, int] = {"claimed": 0, "steps": 0, "completed": 0, "failed": 0, "retried": 0,
+                                         "parked": 0, "taken_over": 0}
         self._main: asyncio.Task | None = None
         self._beat: asyncio.Task | None = None
 
     # ------------------------------------------------------------ lifecycle
+
+    def count(self, name: str, n: int = 1) -> None:
+        self.counters[name] = self.counters.get(name, 0) + n
 
     def poke(self) -> None:
         if self._wakeup is not None:
@@ -140,20 +146,28 @@ class Worker:
         every = max(0.05, self.lease_seconds / 3)
         while not self._stopping:
             await asyncio.sleep(every)
+            if not self._running:
+                continue
+            try:
+                held = await self._db(store.heartbeat_all, self.id, self.runtime.clock(), self.lease_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("worker %s could not extend its leases", self.id)
+                continue
             for inv_id, (task, holder) in list(self._running.items()):
                 ctx = holder[0]
                 if ctx is None:
                     continue
-                try:
-                    flags = await self._db(store.heartbeat, inv_id, ctx._epoch, self.runtime.clock(), self.lease_seconds)
-                    ctx._set_flags(flags)
-                except LeaseLost:
+                now_held = held.get(inv_id)
+                if now_held is None or now_held[0] != ctx._epoch:
+                    if ctx._released:
+                        continue          # it parked or ended by itself between the two looks
                     self._lost.add(inv_id)
+                    self.count("taken_over")
                     task.cancel()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception("heartbeat for %s failed", inv_id)
+                else:
+                    ctx._set_flags(now_held[1])
 
     # ------------------------------------------------------------- one run
 
@@ -161,21 +175,31 @@ class Worker:
         rt, store = self.runtime, self.runtime.store
         inv_id, epoch, parent = row["id"], row["epoch"], row.get("parent_id")
         now = rt.clock
-        spec = rt._handlers.get((row["service"], row["handler"]))
+        versions = rt._versions.get((row["service"], row["handler"]), {})
+        spec = versions.get(row.get("handler_version") or "") or (
+            rt._handlers.get((row["service"], row["handler"])) if not row.get("handler_version") else None)
+        fresh = row["epoch"] == 1 and row["attempt"] == 0
+        self.count("claimed")
 
         async def finish(status, result=None, error=None):
             await self._db(store.finish, inv_id, epoch, status, result, error, now(), parent)
 
         try:
+            if spec is None and versions and not await self._db(store.journal, inv_id):
+                # Pinned to a version this worker does not have, but it has not
+                # started: nothing is lost by running it on the current one.
+                spec = rt._handlers.get((row["service"], row["handler"]))
+                if spec is not None:
+                    await self._db(store.pin_version, inv_id, epoch, spec.version)
             if spec is None:
-                log.warning("no handler %s.%s in this worker; leaving %s for another",
-                            row["service"], row["handler"], inv_id)
+                log.warning("no handler %s.%s version %s in this worker; leaving %s for another",
+                            row["service"], row["handler"], row.get("handler_version"), inv_id)
                 await self._db(store.requeue, inv_id, epoch, now() + 5.0, now())
                 return
             if spec.retry.max_attempts is not None and row["attempt"] >= spec.retry.max_attempts:
                 await self._give_up(spec, inv_id, epoch, parent, row["attempt"], row.get("error"))
                 return
-            journal = await self._db(store.journal, inv_id)
+            journal = [] if fresh else await self._db(store.journal, inv_id)
             ctx = Context(self, row, spec, journal)
             holder[0] = ctx
             if ctx._cancel and not journal:
@@ -183,10 +207,17 @@ class Worker:
                 return
             token = _CURRENT.set(ctx)
             try:
-                result = _plain(await spec.fn(ctx, row["input"]), "the handler's result")
+                try:
+                    result = _plain(await spec.fn(ctx, row["input"]), "the handler's result")
+                finally:
+                    if not self._stopping:
+                        await ctx._drain()       # steps still running in other tasks record their results first
+                    ctx._released = True
             except _Suspend:
+                self.count("parked")
                 return
             except _Retry as r:
+                self.count("retried")
                 await self._db(store.requeue, inv_id, epoch, now() + r.delay, now(),
                                error={"code": "retrying", "message": r.error, "data": None})
                 return
@@ -199,6 +230,7 @@ class Worker:
                 return
             except TerminalError as exc:
                 await finish("failed", error=exc.to_json())
+                self.count("failed")
                 return
             except NonDeterminismError as exc:
                 log.error("%s", exc)
@@ -212,6 +244,7 @@ class Worker:
                 log.warning("invocation %s (%s.%s) failed, try %d: %r", inv_id, row["service"], row["handler"],
                             failures, exc)
                 if spec.retry.allows(failures, exc):
+                    self.count("retried")
                     await self._db(store.requeue, inv_id, epoch, now() + spec.retry.delay(failures), now(),
                                    failed=True, error=error)
                 else:
@@ -220,6 +253,7 @@ class Worker:
             finally:
                 _CURRENT.reset(token)
             await finish("completed", result=result)
+            self.count("completed")
         except LeaseLost:
             log.info("invocation %s was taken over by another worker", inv_id)
         except asyncio.CancelledError:

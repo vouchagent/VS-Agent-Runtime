@@ -6,6 +6,7 @@ finished model calls and tool calls are read back from the journal.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Awaitable, Callable
@@ -46,7 +47,7 @@ def approval_signal(call_id: str) -> str:
 
 async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: list[dict],
                     max_turns: int = 10, approval_timeout: float | None = None,
-                    model_retry: RetryPolicy | None = None) -> dict:
+                    model_retry: RetryPolicy | None = None, parallel_tools: bool = True) -> dict:
     """Run the loop inside a handler until the model stops asking for tools.
 
     ``model`` is one of ``vsruntime.models`` (Claude, OpenAI, Bedrock, Gemini)
@@ -54,7 +55,9 @@ async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: 
 
     Returns ``{"output", "messages", "turns", "usage"}``. A tool that fails, is refused,
     or is not approved in time is reported back to the model as an error, so
-    the model can choose what to do next.
+    the model can choose what to do next. When the model asks for several
+    tools in one turn they run at the same time, unless one of them needs
+    approval or ``parallel_tools`` is False.
     """
     by_name = {t.name: t for t in tools}
     specs = [t.spec() for t in tools]
@@ -70,9 +73,13 @@ async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: 
         usage.append(reply.get("usage"))
         if not calls:
             return {"output": reply.get("content"), "messages": messages, "turns": turn + 1, "usage": usage}
-        for call in calls:
-            messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"],
-                             "content": await _use(ctx, by_name, call, approval_timeout)})
+        if parallel_tools and len(calls) > 1 and not any(
+                by_name.get(c["name"]) and by_name[c["name"]].needs_approval for c in calls):
+            results = await asyncio.gather(*(_use(ctx, by_name, call, approval_timeout) for call in calls))
+        else:
+            results = [await _use(ctx, by_name, call, approval_timeout) for call in calls]
+        for call, result in zip(calls, results):
+            messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result})
     raise TerminalError(f"the agent did not finish within {max_turns} turns", code="max_turns")
 
 

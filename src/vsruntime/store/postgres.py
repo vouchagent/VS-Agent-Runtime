@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import queue
+import threading
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import Iterator
@@ -22,7 +24,14 @@ class PostgresStore(SqlStore):
     for_update = " FOR UPDATE"
     claim_lock = " FOR UPDATE OF i SKIP LOCKED"
 
-    def __init__(self, url: str, pool_size: int = 8):
+    def __init__(self, url: str, pool_size: int | None = None):
+        """``pool_size`` is the most connections this process will ever hold
+        open (default 10, or the VSRT_POOL_SIZE environment variable). Work
+        beyond that waits its turn, so a busy process cannot use up the
+        database's connections."""
+        pool_size = pool_size or int(os.environ.get("VSRT_POOL_SIZE", "10"))
+        self.pool_size = pool_size
+        self._slots = threading.BoundedSemaphore(pool_size)
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -39,10 +48,15 @@ class PostgresStore(SqlStore):
 
     @contextmanager
     def _tx(self) -> Iterator[Tx]:
+        self._slots.acquire()
         try:
-            conn = self._idle.get_nowait()
-        except queue.Empty:
-            conn = self._connect()
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                conn = self._connect()
+        except BaseException:
+            self._slots.release()
+            raise
         healthy = True
         try:
             with conn.transaction():
@@ -62,6 +76,7 @@ class PostgresStore(SqlStore):
                     conn.close()
                 except Exception:
                     pass
+            self._slots.release()
 
     def _schema_lock(self, t: Tx) -> None:
         t.q("SELECT pg_advisory_xact_lock(7426001) AS locked")

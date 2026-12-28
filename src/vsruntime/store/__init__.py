@@ -4,7 +4,7 @@ from .base import TERMINAL, SqlStore
 from .sqlite import SqliteStore
 
 
-def open_store(url: str) -> SqlStore:
+def open_store(url: str, *, pool_size: int | None = None) -> SqlStore:
     """Open a store from an address.
 
     ``sqlite:///file.db`` (a path relative to the working directory),
@@ -21,7 +21,7 @@ def open_store(url: str) -> SqlStore:
     if url.startswith(("postgresql:", "postgres:")):
         from .postgres import PostgresStore
 
-        return PostgresStore(url)
+        return PostgresStore(url, pool_size=pool_size)
     raise ValueError(f"unknown store address: {url.split(':', 1)[0]}:")
 
 
