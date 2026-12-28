@@ -1,0 +1,14 @@
+apiVersion: v2
+name: vs-agent-runtime
+description: VS Agent Runtime on Kubernetes. An API and console Deployment, a worker Deployment, and optional worker autoscaling.
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/vouchagent/VS-Agent-Runtime
+sources:
+  - https://github.com/vouchagent/VS-Agent-Runtime
+keywords:
+  - durable execution
+  - workflow
+  - agents

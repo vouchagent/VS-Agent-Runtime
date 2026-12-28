@@ -1,0 +1,9 @@
+# Send only what the image build needs.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src
+**/__pycache__
+**/*.pyc
+**/*.egg-info

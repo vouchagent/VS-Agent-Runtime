@@ -1,0 +1,48 @@
+{{- if .Values.autoscaling.keda.enabled }}
+{{- $k := .Values.autoscaling.keda }}
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "vsrt.fullname" . }}-worker
+  labels:
+    {{- include "vsrt.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  secretTargetRef:
+    - parameter: token
+      name: {{ required "autoscaling.keda.tokenSecret.name is required: a Secret that holds a token KEDA may read /v1/counts with" $k.tokenSecret.name }}
+      key: {{ $k.tokenSecret.key }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "vsrt.fullname" . }}-worker
+  labels:
+    {{- include "vsrt.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    name: {{ include "vsrt.fullname" . }}-worker
+  minReplicaCount: {{ $k.minReplicas }}
+  maxReplicaCount: {{ $k.maxReplicas }}
+  pollingInterval: {{ $k.pollingInterval }}
+  cooldownPeriod: {{ $k.cooldownPeriod }}
+  {{- with $k.fallback }}
+  fallback:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $k.advanced }}
+  advanced:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  triggers:
+    - type: metrics-api
+      metadata:
+        url: {{ include "vsrt.countsUrl" . | quote }}
+        format: "json"
+        valueLocation: {{ $k.valueLocation | quote }}
+        targetValue: {{ $k.targetReady | quote }}
+        authMode: "bearer"
+      authenticationRef:
+        name: {{ include "vsrt.fullname" . }}-worker
+{{- end }}

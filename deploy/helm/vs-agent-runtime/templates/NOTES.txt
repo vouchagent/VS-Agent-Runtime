@@ -1,0 +1,53 @@
+VS Agent Runtime is installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+  API and console: Deployment {{ include "vsrt.fullname" . }}-api ({{ .Values.api.replicas }} replicas), Service {{ include "vsrt.fullname" . }}-api
+  Workers:         Deployment {{ include "vsrt.fullname" . }}-worker
+  Application:     {{ .Values.app }} in image {{ include "vsrt.image" . }}
+
+The pods start only if these Secrets exist in this namespace:
+
+  {{ .Values.database.existingSecret }} (key {{ .Values.database.key }}): the database address
+{{- if .Values.auth.tokensFile.existingSecret }}
+  {{ .Values.auth.tokensFile.existingSecret }} (key {{ .Values.auth.tokensFile.key }}): the API tokens file
+{{- end }}
+{{- if .Values.auth.token.existingSecret }}
+  {{ .Values.auth.token.existingSecret }} (key {{ .Values.auth.token.key }}): the API token
+{{- end }}
+{{- if .Values.autoscaling.keda.enabled }}
+  {{ .Values.autoscaling.keda.tokenSecret.name }} (key {{ .Values.autoscaling.keda.tokenSecret.key }}): the token KEDA reads /v1/counts with
+{{- end }}
+
+Check the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "vsrt.fullname" . }}-api
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "vsrt.fullname" . }}-worker
+
+{{- if .Values.ingress.enabled }}
+
+Open the console:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/
+{{- end }}
+{{- if not .Values.ingress.tls }}
+
+WARNING: the Ingress has no TLS. API tokens would travel in clear text. Set ingress.tls.
+{{- end }}
+{{- else }}
+
+Open the console from your machine:
+
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "vsrt.fullname" . }}-api 8080:{{ .Values.service.port }}
+  then visit http://127.0.0.1:8080/ and sign in with a token.
+{{- end }}
+
+{{- if .Values.autoscaling.keda.enabled }}
+
+Workers scale between {{ .Values.autoscaling.keda.minReplicas }} and {{ .Values.autoscaling.keda.maxReplicas }} pods on invocations waiting to run (KEDA).
+KEDA must be installed and must be able to reach {{ include "vsrt.countsUrl" . }}
+{{- else if .Values.autoscaling.hpa.enabled }}
+
+Workers scale between {{ .Values.autoscaling.hpa.minReplicas }} and {{ .Values.autoscaling.hpa.maxReplicas }} pods on CPU.
+{{- end }}
+
+Before you upgrade, read the upgrade path:
+  https://github.com/vouchagent/VS-Agent-Runtime/blob/main/docs/deploy.md#upgrading

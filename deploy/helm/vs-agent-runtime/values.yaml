@@ -1,0 +1,236 @@
+# Values for the vs-agent-runtime chart.
+#
+# The chart holds no secrets. Create the Secrets it names yourself, before you
+# install it. See docs/deploy.md in the repository.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The image must contain your handlers. Build it FROM the runtime image and
+# copy your application module in (see deploy/example-app). The runtime image
+# alone has no application, so the default below is a starting point only:
+# set repository and tag to your own image.
+image:
+  repository: ghcr.io/vouchagent/vs-agent-runtime
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Your application as module:attribute. The attribute is a vsruntime.Runtime.
+# The module is imported from the image's working directory (/app).
+app: "app:rt"
+
+# The store. Use PostgreSQL: SQLite works on one machine only.
+database:
+  # An existing Secret whose key holds the address, for example
+  # postgresql://user:password@host:5432/dbname
+  existingSecret: vsrt-database
+  key: VSRT_DATABASE_URL
+  # The most PostgreSQL connections one process keeps open (VSRT_POOL_SIZE).
+  # Empty leaves the runtime's default of 10. Every pod is one process, so
+  # (API pods + worker pods at their maximum) x pool size must stay below the
+  # server's connection limit.
+  poolSize: ""
+
+# Who may call the API. Set one of the two. If both are set, the runtime uses
+# the tokens file.
+auth:
+  # Preferred. An existing Secret with a JSON file of named tokens and roles.
+  # It is mounted as a file and its path is passed in VSRT_API_TOKENS_FILE.
+  tokensFile:
+    existingSecret: vsrt-api-tokens
+    key: tokens.json
+  # Or one administrator token, read into VSRT_API_TOKEN from an existing
+  # Secret. To use it, set its existingSecret and set tokensFile.existingSecret
+  # to "".
+  token:
+    existingSecret: ""
+    key: VSRT_API_TOKEN
+
+# Environment variables for the API and the workers, as a list of
+# {name, value} or {name, valueFrom}. Take secrets from a Secret with
+# valueFrom, never as a plain value.
+env: []
+# envFrom entries (configMapRef or secretRef) for the API and the workers.
+envFrom: []
+
+# The HTTP API and console: `vsrt serve <app> --host 0.0.0.0 --port <port>`.
+# It runs no handlers.
+api:
+  replicas: 2
+  port: 8080
+  # More arguments for `vsrt serve`.
+  extraArgs: []
+  env: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  # Requests in flight get this long to finish when a pod stops.
+  terminationGracePeriodSeconds: 30
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  # /ready answers 503 when the database cannot be reached.
+  readinessProbe:
+    httpGet:
+      path: /ready
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  # Gives a new pod up to 60 seconds to import the application and, on an
+  # upgrade, to wait for the tables to be upgraded.
+  startupProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 2
+    failureThreshold: 30
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+# The workers: `vsrt worker <app>`. They run the handlers.
+worker:
+  # Ignored when either kind of autoscaling below is on.
+  replicas: 2
+  # Invocations one worker runs at once (--concurrency).
+  concurrency: 20
+  # More arguments for `vsrt worker`, for example ["--lease", "60"].
+  extraArgs: []
+  env: []
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  # A stopping worker hands its work back at once, so this can stay short.
+  terminationGracePeriodSeconds: 30
+  # The worker answers GET / on this port with 200 while its loop is running
+  # (--health-port). Set it to 0 to leave the port and the probe out.
+  healthPort: 8081
+  livenessProbe:
+    httpGet:
+      path: /
+      port: health
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+# Expose the console and API. Always use TLS: the token travels in a header.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: vsrt.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # For example:
+  #   - secretName: vsrt-tls
+  #     hosts: [vsrt.example.com]
+  tls: []
+
+# Worker autoscaling. Off by default. Turn on one kind, not both.
+autoscaling:
+  # Scale on the number of invocations waiting to run. Needs KEDA in the
+  # cluster (https://keda.sh). KEDA calls GET /v1/counts on the API service.
+  keda:
+    enabled: false
+    # Keep at least one worker. Timers and delayed starts are noticed by
+    # workers, so with none running nothing would become due.
+    minReplicas: 1
+    maxReplicas: 10
+    pollingInterval: 30
+    cooldownPeriod: 300
+    # Waiting invocations per worker pod that KEDA aims for. A good start is
+    # worker.concurrency.
+    targetReady: 20
+    # An existing Secret that holds a token KEDA sends as
+    # "Authorization: Bearer <token>". Required. A token with the viewer role
+    # is enough. The key holds the token itself, not its SHA-256.
+    tokenSecret:
+      name: ""
+      key: token
+    # Where the number is in the answer of /v1/counts, in GJSON path syntax.
+    # "due" is how many invocations are waiting for a worker right now. It
+    # leaves out delayed starts and retries that are backing off, which more
+    # workers would not speed up. "counts.ready" includes those.
+    valueLocation: "due"
+    # Address KEDA calls. Empty means the chart's own API service:
+    # http://<release>-api.<namespace>.svc:<service.port>/v1/counts
+    url: ""
+    # Optional KEDA fallback, used when the API cannot be reached, e.g.
+    #   failureThreshold: 3
+    #   replicas: 2
+    fallback: {}
+    # Optional spec.advanced of the ScaledObject (HPA behaviour and so on).
+    advanced: {}
+  # Scale on CPU with a plain HorizontalPodAutoscaler. Needs metrics-server
+  # and a CPU request on the workers. CPU says little about work that is
+  # waiting, so prefer KEDA when you can.
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    # Optional spec.behavior of the HorizontalPodAutoscaler.
+    behavior: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # The runtime does not call the Kubernetes API.
+  automount: false
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# More volumes and mounts for the API and the workers. /tmp is already a
+# writable emptyDir.
+extraVolumes: []
+extraVolumeMounts: []
