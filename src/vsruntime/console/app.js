@@ -6,7 +6,9 @@
   var app = document.getElementById('app');
   var token = sessionStorage.getItem('vsrt_token') || '';
   var handlers = [];
-  var me = { name: '', role: 'admin' };
+  var me = { name: '', role: 'admin', namespaces: ['default'], all_namespaces: true };
+  var ns = sessionStorage.getItem('vsrt_ns') || '';        // '' means every namespace this token may see
+  var live = null;                                         // an open stream of an invocation's output
   var RANK = { viewer: 1, operator: 2, admin: 3 };
   function can(role) { return RANK[me.role] >= RANK[role]; }
   var poll = null;
@@ -47,6 +49,7 @@
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
+    if (ns && path.indexOf('v1/') === 0) path += (path.indexOf('?') < 0 ? '?' : '&') + 'namespace=' + seg(ns);
     return fetch(path, init).then(function (r) {
       if (r.status === 401) {
         showLogin(token ? 'That token was not accepted.' : '');
@@ -155,13 +158,30 @@
 
   // ---------------------------------------------------------------- shell
 
-  var NAV = [['', 'Overview'], ['invocations', 'Invocations'], ['start', 'Start one'], ['state', 'State'], ['limits', 'Limits'], ['audit', 'Audit trail']];
+  var NAV = [['', 'Overview'], ['attention', 'Needs attention'], ['invocations', 'Invocations'], ['start', 'Start one'],
+    ['schedules', 'Schedules'], ['state', 'State'], ['limits', 'Limits'], ['audit', 'Audit trail']];
+
+  function nsPicker() {
+    var all = (me.namespaces || []).slice();
+    if (ns && all.indexOf(ns) < 0) all.push(ns);
+    if (all.length < 2 && !ns) return null;
+    var pick = h('select', { style: 'width:100%' }, [h('option', { value: '', text: 'Every namespace' })].concat(all.map(function (n) {
+      return h('option', { value: n, text: n, selected: n === ns });
+    })));
+    pick.addEventListener('change', function () {
+      ns = pick.value;
+      if (ns) sessionStorage.setItem('vsrt_ns', ns); else sessionStorage.removeItem('vsrt_ns');
+      route();
+    });
+    return h('div', { style: 'padding:0 10px 12px' }, field('Namespace', pick));
+  }
 
   function shell(active) {
     var main = h('main', { class: 'main' });
     clear(app).appendChild(h('div', { class: 'shell' },
       h('nav', { class: 'side', 'aria-label': 'Sections' },
         h('div', { class: 'brand' }, 'VS Agent Runtime', h('small', { text: 'console' })),
+        nsPicker(),
         NAV.filter(function (n) {
           return (n[0] !== 'audit' || can('admin')) && (n[0] !== 'start' || can('operator'));
         }).map(function (n) {
@@ -170,7 +190,7 @@
         }),
         h('div', { class: 'foot' }, token ? h('div', { style: 'margin-bottom:8px', text: me.name + ' (' + me.role + ')' }) : null,
           token ? h('button', { type: 'button', text: 'Sign out', onclick: function () {
-          token = ''; sessionStorage.removeItem('vsrt_token'); showLogin('');
+          token = ''; ns = ''; sessionStorage.removeItem('vsrt_token'); sessionStorage.removeItem('vsrt_ns'); showLogin('');
         } }) : 'No sign-in is set on this server.')),
       main));
     return main;
@@ -196,7 +216,49 @@
     input.focus();
   }
 
-  function stop() { if (poll) clearInterval(poll); poll = null; }
+  function stop() {
+    if (poll) clearInterval(poll);
+    poll = null;
+    if (live) live.abort();
+    live = null;
+  }
+
+  /* Act on every invocation that matches. The first press counts them; the second does it. */
+  function bulkButton(label, action, filter, say, done) {
+    var b = h('button', { type: 'button', class: action === 'resume' || action === 'restart' ? '' : 'danger', text: label });
+    var t = null;
+    function disarm() { clearTimeout(t); b.classList.remove('armed'); b.textContent = label; b.disabled = false; }
+    b.addEventListener('click', function () {
+      var path = 'v1/bulk/' + action + query(filter);
+      if (!b.classList.contains('armed')) {
+        b.disabled = true;
+        api('POST', path + '&dry_run=1').then(function (r) {
+          b.disabled = false;
+          if (!r.matched) { say.say('warn', 'Nothing matches.'); return; }
+          b.classList.add('armed');
+          b.textContent = label + ': ' + r.matched.toLocaleString() + (r.more ? '+' : '') + ' invocations. Sure?';
+          t = setTimeout(disarm, 6000);
+        }).catch(function (e) { disarm(); say.say('bad', e.message); });
+        return;
+      }
+      disarm(); b.disabled = true;
+      api('POST', path).then(function (r) {
+        b.disabled = false;
+        say.say(r.failed ? 'warn' : 'ok', r.changed.toLocaleString() + ' changed' +
+          (r.failed ? ', ' + r.failed + ' could not be' : '') + (r.more ? '. There are more: press again.' : '.'));
+        if (done) done();
+      }).catch(function (e) { b.disabled = false; say.say('bad', e.message); });
+    });
+    return b;
+  }
+
+  var BULK = {
+    paused: [['Resume all', 'resume'], ['Cancel all', 'cancel'], ['Kill all', 'kill']],
+    failed: [['Start all again', 'restart']], cancelled: [['Start all again', 'restart']], killed: [['Start all again', 'restart']],
+    ready: [['Pause all', 'pause'], ['Cancel all', 'cancel'], ['Kill all', 'kill']],
+    running: [['Pause all', 'pause'], ['Cancel all', 'cancel'], ['Kill all', 'kill']],
+    suspended: [['Pause all', 'pause'], ['Cancel all', 'cancel'], ['Kill all', 'kill']]
+  };
 
   function every(fn) {
     stop();
@@ -242,7 +304,7 @@
         TILES.forEach(function (t) {
           var n = counts[t[0]] || 0;
           tiles.appendChild(h('a', { class: 'tile' + (t[0] === 'paused' && n ? ' alert' : ''),
-            href: '#/invocations' + query({ status: t[0] }) }, h('b', { text: n.toLocaleString() }), h('span', { text: t[1] })));
+            href: t[0] === 'paused' ? '#/attention' : '#/invocations' + query({ status: t[0] }) }, h('b', { text: n.toLocaleString() }), h('span', { text: t[1] })));
         });
         clear(attention).appendChild(table(['Invocation', 'Handler', 'Why it is paused', 'Since'],
           r[1].invocations.map(function (i) {
@@ -279,41 +341,156 @@
     var service = h('select', {}, [h('option', { value: '', text: 'Any service' })].concat(services.map(function (s) {
       return h('option', { value: s, text: s, selected: params.service === s });
     })));
+    var names = [];
+    handlers.forEach(function (x) { if ((!params.service || x.service === params.service) && names.indexOf(x.handler) < 0) names.push(x.handler); });
+    var handler = h('select', {}, [h('option', { value: '', text: 'Any handler' })].concat(names.map(function (n) {
+      return h('option', { value: n, text: n, selected: params.handler === n });
+    })));
     var key = h('input', { type: 'text', value: params.key || '', placeholder: 'exact key' });
     var open = h('input', { type: 'text', placeholder: 'invocation id', class: 'mono' });
+    var say = messages();
+    var filter = { status: params.status, service: params.service, handler: params.handler, key: params.key };
+    var bulk = params.status && can('operator') && BULK[params.status] ? h('div', { class: 'panel row' },
+      h('span', { class: 'muted', text: 'Every invocation that matches, not only this page:' }),
+      BULK[params.status].map(function (b) { return bulkButton(b[0], b[1], filter, say, function () { load(); }); })) : null;
     var list = h('div', {});
     var pager = h('div', { class: 'row', style: 'margin-top:12px' });
     function go(off) {
-      location.hash = '#/invocations' + query({ status: status.value, service: service.value, key: key.value.trim(), offset: off || '' });
+      location.hash = '#/invocations' + query({ status: status.value, service: service.value, handler: handler.value, key: key.value.trim(), offset: off || '' });
     }
     add(main, [
       h('div', { class: 'head' }, h('h1', { text: 'Invocations' })),
       h('form', { class: 'panel form', onsubmit: function (e) { e.preventDefault(); go(0); } },
-        field('Status', status), field('Service', service), field('Key', key),
+        field('Status', status), field('Service', service), field('Handler', handler), field('Key', key),
         h('div', {}, h('button', { class: 'primary', type: 'submit', text: 'Show' }))),
       h('form', { class: 'panel row', onsubmit: function (e) {
         e.preventDefault();
         if (open.value.trim()) location.hash = '#/invocations/' + seg(open.value.trim());
       } }, h('div', { class: 'grow' }, field('Open by id', open)), h('button', { type: 'submit', text: 'Open' })),
+      say, bulk,
       h('div', { class: 'panel' }, list, pager)
     ]);
     open.style.width = '100%';
     status.addEventListener('change', function () { go(0); });
-    service.addEventListener('change', function () { go(0); });
-    every(function () {
-      return api('GET', 'v1/invocations' + query({ status: params.status, service: params.service, key: params.key,
-        limit: PAGE, offset: offset })).then(function (r) {
-        clear(list).appendChild(table(['Invocation', 'Handler', 'Status', 'Tries', 'Started', 'Last change'],
+    service.addEventListener('change', function () { handler.value = ''; go(0); });
+    handler.addEventListener('change', function () { go(0); });
+    var many = !ns && (me.namespaces || []).length > 1;
+    function load() {
+      return api('GET', 'v1/invocations' + query({ status: params.status, service: params.service, handler: params.handler,
+        key: params.key, limit: PAGE, offset: offset })).then(function (r) {
+        clear(list).appendChild(table(['Invocation', 'Handler'].concat(many ? ['Namespace'] : [], ['Status', 'Tries', 'Started', 'Last change']),
           r.invocations.map(function (i) {
             return h('tr', { class: 'click', onclick: function () { location.hash = '#/invocations/' + seg(i.id); } },
-              h('td', {}, invLink(i.id)), h('td', {}, target(i)), h('td', {}, chip(i.status)),
+              h('td', {}, invLink(i.id)), h('td', {}, target(i)), many ? h('td', { text: i.namespace || 'default' }) : null, h('td', {}, chip(i.status)),
               h('td', { text: i.attempt ? i.attempt + 1 : 1 }), h('td', {}, when(i.created_at)), h('td', {}, when(i.updated_at)));
           }), 'No invocations match.'));
         clear(pager);
         if (offset > 0) pager.appendChild(h('button', { type: 'button', text: 'Newer', onclick: function () { go(Math.max(0, offset - PAGE)); } }));
         if (r.invocations.length === PAGE) pager.appendChild(h('button', { type: 'button', text: 'Older', onclick: function () { go(offset + PAGE); } }));
       });
-    });
+    }
+    every(load);
+  }
+
+  // ------------------------------------------------------ needs attention
+
+  function attention(main) {
+    var say = messages();
+    var paused = h('div', {}), failed = h('div', {}), sent = h('div', {});
+    var op = can('operator');
+    function load() {
+      return Promise.all([api('GET', 'v1/invocations' + query({ status: 'paused', limit: 100 })),
+        api('GET', 'v1/invocations' + query({ status: 'failed', limit: 100 })), api('GET', 'v1/alerts' + query({ limit: 50 }))]).then(function (r) {
+        clear(paused).appendChild(table(['Invocation', 'Handler', 'Why it is paused', 'Since'], r[0].invocations.map(function (i) {
+          return h('tr', {}, h('td', {}, invLink(i.id)), h('td', {}, target(i)),
+            h('td', { class: 'cell', text: i.pause_reason || '' }), h('td', {}, when(i.updated_at)));
+        }), 'Nothing is waiting for a decision.'));
+        clear(failed).appendChild(table(['Invocation', 'Handler', 'Error', 'When'], r[1].invocations.map(function (i) {
+          var err = i.error || {};
+          return h('tr', {}, h('td', {}, invLink(i.id)), h('td', {}, target(i)),
+            h('td', { class: 'cell' }, err.code ? h('span', { class: 'mono', text: err.code + '  ' }) : null, brief(err.message || '')),
+            h('td', {}, when(i.completed_at || i.updated_at)));
+        }), 'Nothing has failed.'));
+        clear(sent);
+        add(sent, [h('p', { class: 'muted', text: r[2].addresses
+          ? 'Alerts go to ' + r[2].addresses + (r[2].addresses === 1 ? ' address' : ' addresses') + ' set on this server. One that cannot be delivered is tried again.'
+          : 'No address is set on this server, so alerts are only listed here. Set VSRT_ALERT_WEBHOOK or VSRT_ALERT_SLACK_WEBHOOK, or call alert_to().' }),
+          table(['Raised', 'Kind', 'Invocation', 'Handler', 'Reason', 'Delivery'], r[2].alerts.map(function (a) {
+            var state = a.sent_at ? 'sent' : !r[2].addresses ? 'listed only' : a.attempts >= 8 ? 'given up after ' + a.attempts + ' tries'
+              : a.attempts ? 'tried ' + a.attempts + ', will try again' : 'waiting';
+            return h('tr', {}, h('td', {}, when(a.at)), h('td', {}, chip(a.kind)), h('td', {}, invLink(a.invocation_id)),
+              h('td', { class: 'mono', text: a.service + '.' + a.handler }), h('td', { class: 'cell', text: brief(a.reason) }), h('td', { text: state }));
+          }), 'No alerts have been raised.')]);
+      });
+    }
+    add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Needs attention' }),
+      h('div', { class: 'muted', text: 'Invocations that stopped and will not continue by themselves.' }))), say,
+      h('div', { class: 'panel' }, h('div', { class: 'head' }, h('h2', { text: 'Paused: waiting for a person' }),
+        op ? h('div', { class: 'row' }, bulkButton('Resume all', 'resume', { status: 'paused' }, say, load)) : null), paused),
+      h('div', { class: 'panel' }, h('div', { class: 'head' }, h('h2', { text: 'Failed' }),
+        op ? h('div', { class: 'row' }, bulkButton('Start all again', 'restart', { status: 'failed' }, say, load)) : null), failed),
+      h('div', { class: 'panel' }, h('h2', { text: 'Alerts' }), sent)]);
+    every(load);
+  }
+
+  // ------------------------------------------------------------ schedules
+
+  function schedulesView(main) {
+    var say = messages();
+    var list = h('div', {});
+    var name = h('input', { type: 'text', placeholder: 'morning-report' });
+    var handler = h('select', {}, handlers.map(function (x, n) { return h('option', { value: n, text: x.service + '.' + x.handler }); }));
+    var cron = h('input', { type: 'text', placeholder: '0 7 * * mon-fri', class: 'mono' });
+    var everyS = h('input', { type: 'number', min: '1', step: 'any', placeholder: '300' });
+    var tz = h('input', { type: 'text', placeholder: 'UTC' });
+    var key = h('input', { type: 'text' });
+    var input = h('textarea', { rows: 2, placeholder: '{"region": "eu"}' });
+    var overlap = h('select', {}, h('option', { value: 'allow', text: 'start anyway' }), h('option', { value: 'skip', text: 'leave that time out' }));
+    function act(method, path, body, done) {
+      api(method, path, body).then(function () { say.say('ok', done); load(); }).catch(function (e) { say.say('bad', e.message); });
+    }
+    function load() {
+      return api('GET', 'v1/schedules').then(function (r) {
+        clear(list).appendChild(table(['Name', 'Starts', 'When', 'Next', 'Last', ''], r.schedules.map(function (s) {
+          var at = 'v1/schedules/' + seg(s.name) + query({ namespace: ns ? '' : s.namespace });
+          return h('tr', {}, h('td', {}, h('b', { text: s.name }), s.namespace !== 'default' ? h('div', { class: 'muted', text: s.namespace }) : null),
+            h('td', { class: 'mono', text: s.service + '.' + s.handler + (s.obj_key ? ' [' + s.obj_key + ']' : '') }),
+            h('td', {}, s.cron ? [h('span', { class: 'mono', text: s.cron }), ' ', h('span', { class: 'muted', text: s.tz || 'UTC' })]
+              : 'every ' + s.every + ' s', s.overlap === 'skip' ? h('div', { class: 'muted', text: 'skips a time if the last run is still going' }) : null),
+            h('td', {}, s.paused ? chip('paused') : when(s.next_at)),
+            h('td', {}, s.last_id ? [invLink(s.last_id), ' ', when(s.last_at)] : h('span', { class: 'muted', text: 'not yet' })),
+            h('td', {}, h('div', { class: 'row' },
+              can('operator') ? h('button', { type: 'button', text: s.paused ? 'Resume' : 'Hold', onclick: function () {
+                var i = at.indexOf('?');
+                act('POST', (i < 0 ? at : at.slice(0, i)) + '/' + (s.paused ? 'resume' : 'pause') + (i < 0 ? '' : at.slice(i)), undefined,
+                  s.paused ? 'Resumed. It carries on from now.' : 'Held.');
+              } }) : null,
+              can('admin') ? twice('Remove', 'Remove this schedule?', function () { act('DELETE', at, undefined, 'Schedule removed.'); }) : null)));
+        }), 'No schedules are set.'));
+      });
+    }
+    add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Schedules' }),
+      h('div', { class: 'muted', text: 'Handlers started at set times. Each time starts the handler once, however many workers run. ' +
+        'Times missed while nothing was running are not made up.' }))), say, h('div', { class: 'panel' }, list),
+      can('admin') && handlers.length ? h('form', { class: 'panel', onsubmit: function (e) {
+        e.preventDefault();
+        var x = handlers[handler.value];
+        try {
+          if (!name.value.trim()) throw new Error('Give the schedule a name');
+          if (!!cron.value.trim() === !!everyS.value) throw new Error('Give a cron line or a number of seconds, one of them');
+          var body = { service: x.service, handler: x.handler, input: parseJson(input.value, 'The input'), overlap: overlap.value };
+          if (cron.value.trim()) { body.cron = cron.value.trim(); if (tz.value.trim()) body.tz = tz.value.trim(); }
+          else body.every = parseFloat(everyS.value);
+          if (key.value.trim()) body.key = key.value.trim();
+          act('PUT', 'v1/schedules/' + seg(name.value.trim()), body, 'Schedule saved.');
+        } catch (err) { say.say('bad', err.message); }
+      } }, h('h2', { text: 'Set a schedule' }),
+        h('div', { class: 'form gap' }, field('Name', name), field('Handler', handler), field('Key (entities and workflows)', key)),
+        h('div', { class: 'form gap' }, field('Cron: minute hour day month weekday', cron), field('Time zone for cron', tz),
+          field('Or every this many seconds', everyS), field('If the last run has not ended', overlap)),
+        h('div', { class: 'field' }, field('Input (JSON, optional)', input)),
+        h('button', { class: 'primary', type: 'submit', text: 'Save' })) : null]);
+    every(load);
   }
 
   // --------------------------------------------------------------- detail
@@ -345,6 +522,43 @@
     var io = h('div', { class: 'cols gap' });
     var children = h('div', {});
     var base = 'v1/invocations/' + seg(id);
+    var outText = h('pre', { class: 'json' });
+    var outPanel = h('div', { class: 'panel', hidden: true }, h('h2', { text: 'Live output' }), outText);
+
+    /* What the handler sends with ctx.emit, as it arrives: a model's words, progress. */
+    function follow() {
+      live = new AbortController();
+      var headers = { Accept: 'text/event-stream' };
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      fetch(base + '/stream', { headers: headers, signal: live.signal }).then(function (r) {
+        if (!r.ok || !r.body) return;
+        var reader = r.body.getReader(), decoder = new TextDecoder(), buffer = '';
+        function show(data) {
+          outPanel.hidden = false;
+          var stick = outText.scrollTop + outText.clientHeight >= outText.scrollHeight - 4;
+          if (data && data.type === 'text' && typeof data.text === 'string') outText.appendChild(document.createTextNode(data.text));
+          else outText.appendChild(h('div', { class: 'muted', text: typeof data === 'string' ? data : JSON.stringify(data) }));
+          if (stick) outText.scrollTop = outText.scrollHeight;
+        }
+        function pump() {
+          return reader.read().then(function (x) {
+            if (x.done) return;
+            buffer += decoder.decode(x.value, { stream: true });
+            var cut;
+            while ((cut = buffer.indexOf('\n\n')) >= 0) {
+              var block = buffer.slice(0, cut);
+              buffer = buffer.slice(cut + 2);
+              block.split('\n').forEach(function (line) {
+                if (line.indexOf('data: ') !== 0 || block.indexOf('event: end') === 0) return;
+                try { show(JSON.parse(line.slice(6)).data); } catch (e) { /* not an event of ours */ }
+              });
+            }
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function () {});
+    }
 
     function act(path, body, done) {
       api('POST', base + '/' + path, body).then(function () { say.say('ok', done); refresh(); })
@@ -365,7 +579,7 @@
 
     add(main, [
       h('div', { class: 'head' }, title, actions), say,
-      h('div', { class: 'panel' }, facts), decide, io,
+      h('div', { class: 'panel' }, facts), decide, outPanel, io,
       h('div', { class: 'panel' }, h('h2', { text: 'Journal: what it has done' }), journal),
       h('div', { class: 'panel' }, h('h2', { text: 'Invocations it called' }), children),
       signalForm
@@ -422,12 +636,15 @@
           inv.status === 'paused' ? [h('dt', { text: 'Paused because' }), h('dd', { text: inv.pause_reason || 'no reason given' })] : null,
           !ended && waits.length ? [h('dt', { text: 'Waiting for' }), h('dd', {}, waits.map(function (e) { return h('div', {}, waitingFor(id, e)); }))] : null,
           inv.cancel_requested && !ended ? [h('dt', { text: 'Cancel' }), h('dd', { text: 'asked for; the handler is undoing its work or has not reached a step yet' })] : null,
+          inv.namespace && inv.namespace !== 'default' ? [h('dt', { text: 'Namespace' }), h('dd', { text: inv.namespace })] : null,
           h('dt', { text: 'Started' }), h('dd', {}, when(inv.created_at)),
           h('dt', { text: 'Last change' }), h('dd', {}, when(inv.updated_at)),
           ended ? [h('dt', { text: 'Ended' }), h('dd', {}, when(inv.completed_at))] : null,
           inv.status === 'ready' && inv.next_run_at * 1000 > Date.now() ? [h('dt', { text: 'Runs next' }), h('dd', {}, when(inv.next_run_at))] : null,
           h('dt', { text: 'Tries' }), h('dd', { text: (inv.attempt || 0) + 1 }),
           inv.handler_version ? [h('dt', { text: 'Handler version' }), h('dd', { text: inv.handler_version })] : null,
+          inv.retention ? [h('dt', { text: ended ? 'Removed' : 'Kept after it ends for' }),
+            h('dd', {}, ended && inv.completed_at ? when(inv.completed_at + inv.retention) : Math.round(inv.retention / 3600) + ' h')] : null,
           inv.parent_id ? [h('dt', { text: 'Called by' }), h('dd', {}, invLink(inv.parent_id))] : null,
           inv.idempotency_key ? [h('dt', { text: 'Idempotency key' }), h('dd', { class: 'mono', text: inv.idempotency_key })] : null,
           inv.limits && inv.limits.length ? [h('dt', { text: 'Limits it runs under' }), h('dd', { class: 'mono', text: inv.limits.join(', ') })] : null));
@@ -467,6 +684,7 @@
       });
     }
     every(refresh);
+    follow();              // after every(): starting the refresh closes any stream left from the page before
   }
 
   var KIND = { step: 'step', sleep: 'timer', signal: 'wait for signal', call: 'call', send: 'send', attach: 'attach',
@@ -551,7 +769,14 @@
           h('h2', { text: params.service + ' [' + params.key + ']' }),
           names.length ? json(r.state) : h('div', { class: 'empty', text: 'Nothing is stored for this key.' }),
           h('p', { style: 'margin-top:12px' }, h('a', { href: '#/invocations' + query({ service: params.service, key: params.key }),
-            text: 'Invocations for this key' }))));
+            text: 'Invocations for this key' })),
+          can('admin') ? h('div', { class: 'row' }, twice('Erase everything kept for this key',
+            'Erase its state, ended invocations and journals? This cannot be undone.', function () {
+              api('DELETE', 'v1/state/' + seg(params.service) + '/' + seg(params.key)).then(function (d) {
+                say.say('ok', 'Erased: ' + d.erased.invocations + ' invocations and the state of this key.');
+                clear(out);
+              }).catch(function (e) { say.say('bad', e.message); });
+            }), h('span', { class: 'muted', text: 'For a request to delete a person\'s data. Refused while an invocation for the key is still going.' })) : null));
       }).catch(function (e) { say.say('bad', e.message); });
     }
   }
@@ -597,7 +822,7 @@
   function audit(main, params) {
     var list = h('div', {});
     add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Audit trail' }),
-      h('div', { class: 'muted', text: 'Every change made through the API, with the name of the token that made it.' +
+      h('div', { class: 'muted', text: 'Every change, whether made through the API, the command line or Python, with who made it.' +
         (params.target ? ' Showing only ' + params.target + '.' : '') }))),
       h('div', { class: 'panel' }, list)]);
     every(function () {
@@ -606,7 +831,7 @@
           var isInv = e.target && /^[0-9a-f]{32}$|^wf-/.test(e.target);
           return h('tr', {}, h('td', {}, when(e.at)), h('td', { text: e.actor }), h('td', { text: e.role || '' }),
             h('td', { text: e.action }), h('td', {}, isInv ? invLink(e.target) : h('span', { class: 'mono', text: e.target || '' })));
-        }), 'Nothing has been changed through the API yet.'));
+        }), 'Nothing has been changed yet.'));
       });
     });
   }
@@ -627,6 +852,8 @@
     var main = shell(section);
     if (section === 'invocations' && path[1]) detail(main, path[1]);
     else if (section === 'invocations') invocations(main, params);
+    else if (section === 'attention') attention(main);
+    else if (section === 'schedules') schedulesView(main);
     else if (section === 'start') startOne(main);
     else if (section === 'state') state(main, params);
     else if (section === 'limits') limitsView(main);
@@ -639,6 +866,7 @@
     Promise.all([api('GET', 'v1/handlers'), api('GET', 'v1/whoami')]).then(function (r) {
       handlers = r[0].handlers;
       me = r[1];
+      if (ns && !me.all_namespaces && (me.namespaces || []).indexOf(ns) < 0) { ns = ''; sessionStorage.removeItem('vsrt_ns'); }
       route();
     }).catch(function (e) {
       if (e.message !== 'sign in needed') clear(app).appendChild(h('div', { class: 'panel login' },
