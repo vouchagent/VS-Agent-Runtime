@@ -58,12 +58,13 @@ More: [deploying on Kubernetes](docs/deploy.md) · [agent frameworks](docs/frame
 ## Install
 
 ```
-pip install "vs-agent-runtime[postgres,http] @ git+https://github.com/vouchagent/VS-Agent-Runtime"
+pip install "vs-agent-runtime[postgres,http]"
 ```
 
-Python 3.11 or newer. The package is built for PyPI as `vs-agent-runtime`
-(see [Releasing](CONTRIBUTING.md#releasing)); once a release is published
-there, `pip install "vs-agent-runtime[postgres,http]"` does the same.
+Python 3.11 or newer. The package is on
+[PyPI](https://pypi.org/project/vs-agent-runtime/) from version 0.3.0. For
+the code on `main` instead:
+`pip install "vs-agent-runtime[postgres,http] @ git+https://github.com/vouchagent/VS-Agent-Runtime"`.
 
 | Extra | Adds | For |
 |---|---|---|
@@ -777,9 +778,10 @@ not across regions.
   built into that program are not. See [docs/frameworks.md](docs/frameworks.md).
 - **Its own storage, sharding or more than one region.** One database holds
   everything; see [Scale](#scale).
-- **A published package.** The PyPI package and the container image are built
-  and checked in CI; publishing them needs the repository owner's accounts
-  (see [Releasing](CONTRIBUTING.md#releasing)). The same holds for the TypeScript SDK on npm.
+- **The TypeScript SDK on npm.** The Python package is on PyPI and the
+  container image on ghcr; the TypeScript SDK is built and checked in CI, and
+  publishing it needs the repository owner's npm account
+  (see [Releasing](CONTRIBUTING.md#releasing)).
 
 Not exercised against the real thing: SQS, Kafka and AWS KMS were tested with
 stand-in clients, the chart was rendered and validated but not installed on a

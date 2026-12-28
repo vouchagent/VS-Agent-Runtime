@@ -52,8 +52,8 @@ The tag makes `.github/workflows/image.yml` push the container image to
 `ghcr.io/vouchagent/vs-agent-runtime`. The release makes
 `.github/workflows/publish.yml` build and check the Python package.
 
-**Uploading to PyPI** is switched off until it is set up once, by an owner of
-the repository:
+**Uploading to PyPI** is on: every published release is uploaded. It was set
+up once, by an owner of the repository, like this:
 
 1. On pypi.org, add a *trusted publisher* for the project `vs-agent-runtime`
    (for a project that does not exist yet: Account, Publishing, "Add a new
@@ -63,8 +63,7 @@ the repository:
    Environments) and a repository variable `PYPI_PUBLISH` with the value
    `true` (Settings, Secrets and variables, Actions, Variables).
 
-After that every published release is uploaded, with no token stored
-anywhere. To upload one by hand instead: `twine upload dist/*` with a PyPI
+No token is stored anywhere. To upload one by hand instead: `twine upload dist/*` with a PyPI
 API token.
 
 **Publishing the TypeScript SDK to npm** is switched off in the same way.
