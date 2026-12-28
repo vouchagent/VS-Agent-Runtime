@@ -1,5 +1,9 @@
 # VS Agent Runtime
 
+[![tests](https://github.com/vouchagent/VS-Agent-Runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/vouchagent/VS-Agent-Runtime/actions/workflows/ci.yml)
+[![licence: Apache 2.0](https://img.shields.io/badge/licence-Apache%202.0-blue.svg)](LICENSE)
+![python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+
 A durable execution runtime for agents and backends, written in Python.
 
 You write ordinary async functions. The runtime writes every step they take to
@@ -38,6 +42,14 @@ async def main():
 asyncio.run(main())
 ```
 
+![The console's overview: counts by status, what needs a person, handlers and limits](docs/overview.png)
+
+**Contents:** [Install](#install) · [What it gives you](#what-it-gives-you) · [How it works](#how-it-works) ·
+[The handler context](#the-handler-context) · [Changing code that is in flight](#changing-code-that-is-in-flight) ·
+[Flow control](#flow-control) · [Agents](#agents) · [Running it](#running-it) · [The console](#the-console) ·
+[Running it for an organisation](#running-it-for-an-organisation) · [Scale](#scale) ·
+[What is not built](#what-is-not-built) · [Tests](#tests)
+
 ## Install
 
 ```
@@ -58,7 +70,10 @@ HTTP API.
 | **Workflows** | A process that runs once per key, with handlers beside it and named promises anyone can settle. |
 | **Timers and signals** | Durable sleep, signals with payloads, one-time callback addresses for people and outside systems, time limits on every wait. |
 | **Flow control** | Limits on how many invocations run at once, and how many start per period, by any scope you name: a tenant, a user, a model, a downstream system. Limits combine. |
-| **Operations** | A worker you can run many of, a command line, an HTTP API with token auth, the full journal of every invocation, pause, resume, cancel with clean-up, kill. |
+| **Parallel steps** | Steps started together with `asyncio.gather` run at the same time and are journaled in a fixed order. |
+| **Versions** | A handler can be registered in several versions. An invocation finishes on the version it started on; `ctx.patched` guards a small change inside one handler. |
+| **Operations** | A worker you can run many of, a command line, an HTTP API, a web console, the full journal of every invocation, pause, resume, cancel with clean-up, kill, restart. |
+| **For an organisation** | Named tokens with viewer, operator and admin roles, an audit trail of every change, Prometheus metrics, health and readiness addresses, a capped connection pool, and tables that upgrade themselves. |
 | **Agents** | A durable model-and-tools loop with human approval, adapters for Claude, OpenAI, Amazon Bedrock and Gemini, and a decorator that makes any framework's tools and model calls durable. |
 
 ## How it works
@@ -163,6 +178,62 @@ except TerminalError:
 `rt.cancel(id)` raises `Cancelled` in the handler at its next step or wait,
 so the same `except` block runs, and reaches the invocations it called.
 `rt.kill(id)` ends it at once with no clean-up.
+
+### Steps side by side
+
+Steps started together run at the same time. Their places in the journal are
+fixed in the order they were started, so a replay reads each result back to
+the right one:
+
+```python
+pages = await asyncio.gather(*(ctx.step(f"fetch {u}", fetch, u) for u in urls))
+```
+
+A step that fails does not stop the others; use `return_exceptions=True` to
+collect them. The built-in agent loop runs a model's tool calls this way when
+it asks for several in one turn, unless one of them needs approval.
+
+## Changing code that is in flight
+
+An invocation replays its journal against the handler's code. If a new
+deployment reorders, adds or removes a step **before the point an in-flight
+invocation has reached**, the replay no longer matches. There are two ways to
+change such code safely.
+
+**Keep the old version beside the new one.** New invocations run the current
+version; those already started finish on theirs. Delete the old function once
+none are left (`vsrt show <id>` and the console give an invocation's version).
+
+```python
+@orders.handler("place", version="1", current=False)
+async def place_v1(ctx, order): ...          # the code as it was
+
+@orders.handler("place", version="2")
+async def place(ctx, order): ...             # the code as it is now
+```
+
+**Or guard a small change inside one handler.** An invocation that reaches
+the guard for the first time takes the new path and records that it did. One
+that had already passed that point gets `False`, on every replay.
+
+```python
+await ctx.step("charge", charge, order)
+if await ctx.patched("fraud-check"):
+    await ctx.step("fraud check", check, order)
+await ctx.wait_signal("approved")
+```
+
+What the runtime does in each case:
+
+| Case | What happens |
+|---|---|
+| The invocation has not started yet | It runs on the current version, whatever it was submitted under. |
+| It has started, and a worker has its version | It carries on, on that version. |
+| It has started, and no worker has its version | It waits, untouched, until a worker that has that version is running. Nothing is lost. |
+| Its version's code was changed without a new version or a guard | It fails with code `non_deterministic`, and the error says how to fix it. `rt.restart(id)` (or `vsrt restart`, or the console) starts it again from the beginning as a new invocation on the current code. |
+
+Changes after the point every in-flight invocation has reached, and changes
+inside a step's function, need neither.
 
 ## Flow control
 
@@ -287,17 +358,19 @@ answer invocations:
 | `POST /v1/invoke/{service}/{handler}?key=&wait=&delay=&limit=` | Start a handler. The body is its input. `Idempotency-Key` header supported. |
 | `GET /v1/invocations`, `/v1/invocations/{id}`, `/{id}/journal` | List, read (with `?wait=` to wait for the end), and see what it did. |
 | `POST /v1/invocations/{id}/signals/{name}` | Send a signal. |
-| `POST /v1/invocations/{id}/{pause\|resume\|cancel\|kill}` | Control it. |
+| `POST /v1/invocations/{id}/{pause\|resume\|cancel\|kill\|restart}` | Control it. |
 | `POST /v1/invocations/{id}/steps/{entry}` | Decide a step whose outcome is unknown. |
 | `POST /v1/callbacks/{id}/{resolve\|reject}` | Answer a callback. |
 | `POST /v1/promises/{workflow}/{key}/{name}/{resolve\|reject}` | Settle a workflow promise. |
 | `GET /v1/state/{service}/{key}` | Read a key's state. |
 | `GET /v1/limits`, `PUT`/`DELETE /v1/limits/{scope}` | Manage limits. |
+| `GET /v1/audit?target=&actor=` | Who changed what. |
+| `GET /v1/whoami`, `/v1/handlers`, `/v1/counts` | The caller's name and role, the handlers and their versions, counts by status. |
+| `GET /metrics`, `/health`, `/ready` | Prometheus metrics (needs a token), liveness, and whether the database answers. |
 
-Every `/v1` address needs `Authorization: Bearer <token>`. The token can start
-any handler and stop any invocation: treat it as an administrator's secret and
-put the API behind TLS. The server refuses to start without a token unless you
-pass `--no-auth`, which is allowed only on `127.0.0.1`.
+Every `/v1` address and `/metrics` needs `Authorization: Bearer <token>`. The
+server refuses to start without a token unless you pass `--no-auth`, which is
+allowed only on `127.0.0.1`. Put the API behind TLS.
 
 To run inside an application you already have, start a worker with it:
 
@@ -307,21 +380,121 @@ worker = await rt.worker(concurrency=20).start()
 await worker.stop()        # hands work in flight back at once
 ```
 
+## The console
+
+`vsrt serve` also serves a console at `/`. Sign in with a token.
+
+![One invocation in the console: why it is paused, the decision it needs, its input and its journal](docs/invocation.png)
+
+- **Overview**: counts by status, the invocations that need a person,
+  handlers with their versions, limits and their use.
+- **Invocations**: filter by status, service and key; open one by id.
+- **One invocation**: what it is waiting for, input, result or error, the
+  journal, the invocations it called. Pause, resume, cancel, kill, start
+  again as new, send a signal, and decide a step whose outcome is unknown.
+- **Start one**, **State** for a key, **Limits**, and the **Audit trail**.
+
+It shows only what the signed-in token's role allows. It is plain HTML, CSS
+and JavaScript inside the package: no build step and no requests to anywhere
+else. Its files hold no data and are served under a content policy that
+allows only the page's own script and stylesheet. The token is kept for the
+browser tab only. `create_app(..., console=False)` leaves it out.
+
+## Running it for an organisation
+
+**Access.** Give each person or system its own token and role in a file:
+
+```json
+{"tokens": [
+  {"name": "dashboard", "role": "viewer",   "sha256": "<sha-256 of the token, in hex>"},
+  {"name": "on-call",   "role": "operator", "sha256": "..."},
+  {"name": "platform",  "role": "admin",    "sha256": "..."}
+]}
+```
+
+```
+vsrt serve app:rt --tokens-file tokens.json      # or VSRT_API_TOKENS_FILE
+```
+
+| Role | Can |
+|---|---|
+| `viewer` | Read invocations, journals, state, counts, limits and metrics. |
+| `operator` | Also start invocations and act on them: signal, pause, resume, cancel, kill, restart, decide a step, settle a callback or promise. |
+| `admin` | Also change limits and read the audit trail. |
+
+With `sha256` the file holds no secret; `"token": "..."` is accepted too, and
+must be at least 16 characters. A single `--token` is one admin.
+
+**Audit.** Every change made through the API is recorded with the token's
+name, its role, the action and what it was done to. Refused and failed calls
+record nothing. Read it with `GET /v1/audit`, `vsrt audit`, or the console.
+Changes made in Python or with the `vsrt` command line act on the database
+directly and are not in the trail: record them yourself with `rt.audit(...)`
+if you need them.
+
+**Monitoring.** `/metrics` gives invocations by status, and what the server's
+own worker has claimed, completed, failed, retried, parked and had taken
+over. Alert on `vsrt_invocations{status="paused"}` (someone must decide) and
+on a growing `ready` count (not enough workers, or a limit). `/ready` answers
+503 when the database cannot be reached.
+
+**Database.** Use PostgreSQL. Each process holds at most `pool_size`
+connections (default 10; `Runtime(url, pool_size=...)` or `VSRT_POOL_SIZE`),
+so `processes x pool_size` must stay under the server's connection limit, or
+sit behind a pooler. The tables are created and upgraded by the first process
+that opens them, under a lock; a process older than the tables refuses to
+start. Roll out a new release to every process before relying on a new
+feature. Back up the database as you would any other: it is the whole state.
+
+**Upkeep.** Ended invocations stay until you remove them: run
+`vsrt purge --older-than 30` on a schedule. It works in batches and keeps
+entity state, workflow promises and the audit trail.
+
+**Deploying.** Stop a worker with `SIGTERM`: it hands its work back at once
+and another worker carries on. Read
+[Changing code that is in flight](#changing-code-that-is-in-flight) before a
+release that changes a handler.
+
+## Scale
+
+Every operation an invocation performs is one database transaction, so the
+database sets the ceiling. `benchmarks/load.py` starts invocations that each
+run three steps and call a second handler, runs them on several worker
+processes, and then checks that every result is right and every step ran
+exactly once.
+
+| Database | Run | Result |
+|---|---|---|
+| PostgreSQL 17 in a container limited to 384 MB, on a laptop | 20,000 invocations, 40,000 steps, 4 worker processes | 20.7 s: about 960 invocations and 1,900 steps a second. None wrong, none run twice. |
+| SQLite, same laptop | 4,000 invocations, 8,000 steps, 2 worker processes | 2.7 s: about 1,480 invocations and 2,950 steps a second. None wrong, none run twice. |
+
+These are one run each on a developer's machine, not a server: run the script
+against your own database before you size anything. What keeps it level as
+the tables grow: workers find due work through an index that holds only work
+that can come due, so ended and long-parked invocations cost nothing to skip
+(about 1 ms a look with 20,000 ended rows); each worker extends all its
+leases in one statement; and steps of one invocation can run side by side.
+For a step whose work is slow, the model call or the outside system dominates
+and the journal's cost does not matter.
+
+It has not been tested beyond this: not with millions of rows, not for days,
+not across regions.
+
 ## What is not built
 
 - **Handlers in other languages.** Handlers are Python. Other languages can
   start, signal and control invocations over HTTP, but cannot define them.
-- **A web console.** The journal is available through the command line and the
-  HTTP API only.
 - **Event sources.** Nothing reads from Kafka or other queues; start
   invocations with `submit` or the HTTP API from your own consumer.
-- **Versioned deployments.** In-flight invocations run on whatever code the
-  worker has. A change that reorders a handler's operations stops its
-  in-flight invocations with a clear error; it does not migrate them.
-- **Parallel steps.** Steps of one invocation run one at a time. For real
-  parallel work, `spawn` several handlers and `wait_all`.
-- **Its own storage.** Throughput is bounded by the database: each step is at
-  least one transaction. SQLite suits one machine; use PostgreSQL for several.
+- **Single sign-on.** Access is by token and role. There is no OIDC or SAML
+  sign-in for the console; put it behind your own proxy if you need one.
+- **Separation between tenants.** Limits can be set by tenant, but all
+  invocations share one set of tables and a token sees all of them. Run one
+  database for each tenant that must be kept apart.
+- **Encryption of what is stored.** Inputs, results and state are stored as
+  written. Use the database's own encryption, and do not put secrets in them.
+- **Its own storage, sharding or more than one region.** One database holds
+  everything; see [Scale](#scale).
 - **Framework-specific adapters.** There are adapters for model providers, not
   for agent frameworks; those use `durable_step` as shown above.
 
@@ -339,8 +512,10 @@ VSRT_TEST_POSTGRES_URL=postgresql://... pytest            # SQLite and PostgreSQ
 ```
 
 The suite covers each feature on both databases, including a worker process
-killed with `SIGKILL` in the middle of a step and four workers sharing one
-store. The model adapters are tested by driving the providers' real SDKs
+killed with `SIGKILL` in the middle of a step, four workers sharing one
+store, a new deployment beside in-flight invocations, and an upgrade of
+tables made by an earlier version. The console was checked by driving it in a
+headless browser, which is not part of the suite. The model adapters are tested by driving the providers' real SDKs
 against a local stand-in server; they have not been run against the providers
 themselves.
 
