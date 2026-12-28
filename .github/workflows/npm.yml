@@ -1,0 +1,57 @@
+name: publish to npm
+# Builds the TypeScript SDK for every release and checks what would be published.
+# Uploading is off until the repository owner turns it on: see "Releasing" in CONTRIBUTING.md.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: build and check the package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - run: npm pack --dry-run
+
+  upload:
+    name: upload to npm
+    # Trusted publishing: npm accepts this workflow's identity, so no token is stored.
+    if: github.event_name == 'release' && vars.NPM_PUBLISH == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/vs-agent-runtime
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest          # trusted publishing needs npm 11.5.1 or newer
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - run: npm publish

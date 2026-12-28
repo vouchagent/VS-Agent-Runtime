@@ -19,5 +19,13 @@ try { await client.result((await client.submit("ts", "refuse")).id, 20); } catch
 let missing = 0;
 try { await client.get("nope"); } catch (e) { missing = (e as ApiError).status; }
 const cart = await client.submit("tscart", "add", "plum", { key: "sam", wait: 10 });
-console.log(JSON.stringify({ same: started.id === again.id, result, words, refused, missing, cart: cart.result,
+const asked = await client.submit("ts2", "approval");
+const flow = await client.submit("tsflow", "run", { amount: 3 }, { key: "order-9" });
+for (const id of [asked.id, flow.id]) {
+  while ((await client.get(id)).status !== "suspended") await new Promise((r) => setTimeout(r, 30));
+}
+const delivered = (await client.resolveCallback(`${asked.id}.cb0`, { ok: true })).delivered;
+const settled = (await client.resolvePromise("tsflow", "order-9", "paid", { ref: "client" })).settled;
+const answers = [await client.result(asked.id, 20), await client.result(flow.id, 20)];
+console.log(JSON.stringify({ delivered, settled, answers, same: started.id === again.id, result, words, refused, missing, cart: cart.result,
                              state: (await client.state("tscart", "sam")).state, ns: started.namespace }));
