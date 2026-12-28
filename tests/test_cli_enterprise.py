@@ -72,7 +72,12 @@ def test_worker_stops_cleanly_on_sigterm_and_the_new_commands_work(app):
                          stderr=subprocess.PIPE, text=True)
     try:
         assert "worker started" in w.stdout.readline()
-        health = _wait(lambda: json.load(urllib.request.urlopen("http://127.0.0.1:58123/", timeout=2)))
+        def healthy():
+            try:
+                return json.load(urllib.request.urlopen("http://127.0.0.1:58123/", timeout=2))
+            except OSError:                      # not listening yet
+                return None
+        health = _wait(healthy)
         assert health["ok"] is True
 
         ids = [app("invoke", "cliapp:rt", "jobs.wait", "--namespace", "team-a") for _ in range(3)]

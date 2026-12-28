@@ -90,20 +90,22 @@ async def _worker(args) -> None:
         except (NotImplementedError, RuntimeError):
             pass
     health = None
-    if args.health_port:
-        async def answer(reader, writer):
-            try:
-                await reader.readline()
-                ok = w._main is not None and not w._main.done()
-                body = json.dumps({"ok": ok, "worker": w.id, "running": len(w._running)}).encode()
-                writer.write(b"HTTP/1.1 " + (b"200 OK" if ok else b"503 Service Unavailable") +
-                             b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
-                             str(len(body)).encode() + b"\r\n\r\n" + body)
-                await writer.drain()
-            finally:
-                writer.close()
-        health = await asyncio.start_server(answer, args.health_host, args.health_port)
+
+    async def answer(reader, writer):
+        try:
+            await reader.readline()
+            ok = w._main is not None and not w._main.done()
+            body = json.dumps({"ok": ok, "worker": w.id, "running": len(w._running)}).encode()
+            writer.write(b"HTTP/1.1 " + (b"200 OK" if ok else b"503 Service Unavailable") +
+                         b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                         str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+
     await w.start()
+    if args.health_port:
+        health = await asyncio.start_server(answer, args.health_host, args.health_port)      # only once the worker is running
     try:
         await stop.wait()
         print("stopping: handing work back", flush=True)

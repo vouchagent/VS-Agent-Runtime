@@ -35,7 +35,8 @@ jobs:
       - run: pip install -e ".[dev]"
       # The provider SDKs are needed only by the adapter tests, which skip without them.
       - run: pip install anthropic openai google-genai boto3
-      - run: pytest -q
+      # -rs lists what was skipped and why. The framework tests skip here and run in their own job below.
+      - run: pytest -q -rs
 
   typescript:
     name: typescript sdk
