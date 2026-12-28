@@ -11,17 +11,18 @@ from __future__ import annotations
 import hmac
 import json
 from contextlib import asynccontextmanager
+from importlib import resources
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .errors import Conflict, InvocationFailed, NotFound, TerminalError
 from .runtime import Runtime
 
 _PUBLIC = ("id", "service", "handler", "obj_key", "status", "input", "headers", "result", "error", "attempt",
-           "idempotency_key", "parent_id", "pause_reason", "cancel_requested", "next_run_at", "wake_at",
+           "idempotency_key", "limits", "parent_id", "pause_reason", "cancel_requested", "next_run_at", "wake_at",
            "created_at", "updated_at", "completed_at")
 
 
@@ -31,12 +32,33 @@ def _view(row: dict) -> dict:
     return out
 
 
-def create_app(runtime: Runtime, *, token: str | None, worker=None) -> Starlette:
+# The console's files hold no data: they are served to anyone, and every call
+# the console then makes to /v1 needs the token. The policy below lets the page
+# load only its own script and stylesheet and talk only to this server.
+_CONSOLE_HEADERS = {
+    "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
+_CONSOLE_FILES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+                  "style.css": "text/css; charset=utf-8"}
+
+
+def _console_file(name: str) -> Response:
+    data = resources.files("vsruntime").joinpath("console", name).read_bytes()
+    return Response(data, media_type=_CONSOLE_FILES[name], headers=_CONSOLE_HEADERS)
+
+
+def create_app(runtime: Runtime, *, token: str | None, worker=None, console: bool = True) -> Starlette:
     """Build the web application.
 
     ``token`` is the secret callers must present. Pass ``None`` only for
     local experiments: the API is then open to anyone who can reach it.
     ``worker``, if given, is started and stopped with the application.
+    ``console=False`` leaves out the web console served at ``/``.
     """
 
     async def body(request: Request):
@@ -97,7 +119,7 @@ def create_app(runtime: Runtime, *, token: str | None, worker=None) -> Starlette
     async def list_invocations(request: Request):
         q = request.query_params
         rows = await runtime.list(status=q.get("status"), service=q.get("service"), key=q.get("key"),
-                                  limit=min(int(q.get("limit", 100)), 1000), offset=int(q.get("offset", 0)))
+                                  parent=q.get("parent"), limit=min(int(q.get("limit", 100)), 1000), offset=int(q.get("offset", 0)))
         return JSONResponse({"invocations": [_view(r) for r in rows]})
 
     async def get_invocation(request: Request):
@@ -201,8 +223,22 @@ def create_app(runtime: Runtime, *, token: str | None, worker=None) -> Starlette
             if worker is not None:
                 await worker.stop()
 
+    async def console_page(request: Request):
+        return _console_file("index.html")
+
+    async def console_asset(request: Request):
+        name = request.path_params["name"]
+        if name not in _CONSOLE_FILES or name == "index.html":
+            return Response("not found", status_code=404)
+        return _console_file(name)
+
+    async def no_icon(request: Request):
+        return Response(status_code=204)
+
+    pages = [Route("/", console_page), Route("/console", console_page), Route("/favicon.ico", no_icon),
+             Route("/console/{name}", console_asset)] if console else []
     g = guarded
-    return Starlette(lifespan=lifespan, routes=[
+    return Starlette(lifespan=lifespan, routes=pages + [
         Route("/health", health),
         Route("/v1/handlers", g(handlers)),
         Route("/v1/counts", g(counts)),

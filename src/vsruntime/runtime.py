@@ -388,8 +388,9 @@ class Runtime:
         return row
 
     async def list(self, *, status: str | None = None, service: str | None = None, key: str | None = None,
-                   limit: int = 100, offset: int = 0) -> list[dict]:
-        return await self._db(self.store.list, status=status, service=service, key=key, limit=limit, offset=offset)
+                   parent: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
+        return await self._db(self.store.list, status=status, service=service, key=key, parent=parent,
+                              limit=limit, offset=offset)
 
     async def journal(self, invocation_id: str) -> list[dict]:
         return await self._db(self.store.journal, invocation_id)

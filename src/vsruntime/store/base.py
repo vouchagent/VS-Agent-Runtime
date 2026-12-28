@@ -754,9 +754,9 @@ class SqlStore:
             return _inv(rows[0]) if rows else None
 
     def list(self, *, status: str | None = None, service: str | None = None, key: str | None = None,
-             limit: int = 100, offset: int = 0) -> list[dict]:
+             parent: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
         where, params = [], []
-        for col, val in (("status", status), ("service", service), ("obj_key", key)):
+        for col, val in (("status", status), ("service", service), ("obj_key", key), ("parent_id", parent)):
             if val is not None:
                 where.append(f"{col}=?")
                 params.append(val)

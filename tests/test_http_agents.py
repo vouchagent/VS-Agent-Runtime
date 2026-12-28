@@ -85,6 +85,31 @@ def test_http_api(rt):
     run(main())
 
 
+def test_console_is_served_without_data_and_locked_down(rt):
+    async def main():
+        app = create_app(rt, token="s3cret")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            page = await c.get("/")
+            assert page.status_code == 200 and "console/app.js" in page.text
+            policy = page.headers["content-security-policy"]
+            assert "default-src 'none'" in policy and "script-src 'self'" in policy and "unsafe" not in policy
+            assert page.headers["x-frame-options"] == "DENY"
+            for name, kind in (("app.js", "javascript"), ("style.css", "css")):
+                r = await c.get(f"/console/{name}")
+                assert r.status_code == 200 and kind in r.headers["content-type"]
+                assert "content-security-policy" in r.headers
+            assert (await c.get("/console/index.html")).status_code == 404
+            assert (await c.get("/console/..%2Fcli.py")).status_code == 404
+            assert "s3cret" not in page.text
+            assert (await c.get("/v1/handlers")).status_code == 401          # the page gets nothing without the token
+            script = (await c.get("/console/app.js")).text
+            assert "innerHTML" not in script and "eval(" not in script     # data reaches the page as text only
+        off = create_app(rt, token="s3cret", console=False)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=off), base_url="http://t") as c:
+            assert (await c.get("/")).status_code == 404
+    run(main())
+
+
 def test_agent_loop_with_approval(rt):
     agents = rt.service("agents")
     sent, looked_up, model_calls = [], [], []

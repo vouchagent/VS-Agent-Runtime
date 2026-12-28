@@ -79,6 +79,7 @@ def _serve(args) -> None:
         if not _is_loopback(args.host):
             raise SystemExit("--no-auth is only allowed on this machine's own address (127.0.0.1)")
     worker = rt.worker(concurrency=args.concurrency) if args.worker else None
+    print(f"console: http://{args.host}:{args.port}/", flush=True)
     uvicorn.run(create_app(rt, token=token or None, worker=worker), host=args.host, port=args.port, log_level="info")
 
 
