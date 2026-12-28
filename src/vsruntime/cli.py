@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import importlib
 import ipaddress
 import json
 import logging
 import os
+import signal
 import sys
 import time
 
-from .runtime import Runtime
+from .runtime import Runtime, acting_as
 
 
 def _load(spec: str) -> Runtime:
@@ -25,11 +27,29 @@ def _load(spec: str) -> Runtime:
 
 def _runtime(args) -> Runtime:
     if getattr(args, "app", None):
-        return _load(args.app)
+        rt = _load(args.app)
+        if getattr(args, "namespace", None) not in (None, "*"):
+            rt.namespace = rt._ns(args.namespace)
+        return rt
     url = args.db or os.environ.get("VSRT_DATABASE_URL")
     if not url:
         raise SystemExit("name the store with --db (or VSRT_DATABASE_URL), or the application with --app")
-    return Runtime(url)
+    ns = getattr(args, "namespace", None)
+    return Runtime(url, namespace=ns if ns not in (None, "*") else "default")
+
+
+def _one(args) -> str | None:
+    ns = getattr(args, "namespace", None)
+    if ns == "*":
+        raise SystemExit("this command works in one namespace: name it")
+    return ns
+
+
+def _who() -> str:
+    try:
+        return "cli:" + getpass.getuser()
+    except Exception:
+        return "cli"
 
 
 def _json(text: str | None):
@@ -61,7 +81,70 @@ def _is_loopback(host: str) -> bool:
 async def _worker(args) -> None:
     rt = _load(args.app)
     print(f"worker started: {len(rt.handlers())} handlers, {args.concurrency} at once", flush=True)
-    await rt.worker(concurrency=args.concurrency, lease_seconds=args.lease).run()
+    w = rt.worker(concurrency=args.concurrency, lease_seconds=args.lease, namespaces=args.namespace or None)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)          # a container's stop signal: hand work back, then leave
+        except (NotImplementedError, RuntimeError):
+            pass
+    health = None
+    if args.health_port:
+        async def answer(reader, writer):
+            try:
+                await reader.readline()
+                ok = w._main is not None and not w._main.done()
+                body = json.dumps({"ok": ok, "worker": w.id, "running": len(w._running)}).encode()
+                writer.write(b"HTTP/1.1 " + (b"200 OK" if ok else b"503 Service Unavailable") +
+                             b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                             str(len(body)).encode() + b"\r\n\r\n" + body)
+                await writer.drain()
+            finally:
+                writer.close()
+        health = await asyncio.start_server(answer, args.health_host, args.health_port)
+    await w.start()
+    try:
+        await stop.wait()
+        print("stopping: handing work back", flush=True)
+    finally:
+        await w.stop()
+        if health is not None:
+            health.close()
+        rt.close()
+
+
+async def _source(args) -> None:
+    from . import sources
+    rt = _load(args.app)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        if args.command == "source-sqs":
+            print(f"reading {args.queue_url} into {args.target}", flush=True)
+            await sources.consume_sqs(rt, args.queue_url, args.target, namespace=args.namespace, stop=stop,
+                                      wait_seconds=args.wait_seconds)
+        else:
+            try:
+                from confluent_kafka import Consumer
+            except ImportError:
+                raise SystemExit("reading Kafka needs: pip install 'vs-agent-runtime[kafka]'")
+            consumer = Consumer({"bootstrap.servers": args.brokers, "group.id": args.group,
+                                 "enable.auto.commit": False, "auto.offset.reset": args.offset_reset,
+                                 **dict(o.split("=", 1) for o in args.option or [])})
+            consumer.subscribe(args.topic)
+            print(f"reading {', '.join(args.topic)} into {args.target}", flush=True)
+            try:
+                await sources.consume_kafka(rt, consumer, args.target, namespace=args.namespace, stop=stop)
+            finally:
+                consumer.close()
+    finally:
+        rt.close()
 
 
 def _serve(args) -> None:
@@ -95,10 +178,30 @@ def _serve(args) -> None:
 async def _command(args) -> None:
     rt = _runtime(args)
     try:
+        with acting_as(_who(), "cli"):
+            await _run_command(rt, args)
+    finally:
+        rt.close()
+
+
+def _every(text: str | None) -> float | None:
+    if text is None:
+        return None
+    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(text[-1:])
+    try:
+        return float(text[:-1]) * unit if unit else float(text)
+    except ValueError:
+        raise SystemExit(f"not a length of time: {text} (use e.g. 30s, 5m, 2h, 1d)")
+
+
+async def _run_command(rt: Runtime, args) -> None:
+    if True:
         c = args.command
+        every = None if getattr(args, "namespace", None) in (None, "*") else args.namespace      # for lists: all unless one is named
         if c == "invoke":
             inv_id = await rt.submit(args.target, _json(args.input), key=args.key,
-                                     idempotency_key=args.idempotency_key, delay=args.delay, limits=args.limit)
+                                     idempotency_key=args.idempotency_key, delay=args.delay, limits=args.limit,
+                                     namespace=_one(args))
             if args.wait is None:
                 print(inv_id)
             else:
@@ -109,10 +212,12 @@ async def _command(args) -> None:
                 row = await rt.get(inv_id)
                 _show({k: row[k] for k in ("id", "status", "result", "error")})
         elif c == "ls":
-            rows = await rt.list(status=args.status, service=args.service, key=args.key, limit=args.limit)
+            rows = await rt.list(status=args.status, service=args.service, handler=args.handler, key=args.key,
+                                 limit=args.limit, namespace=every)
             for r in rows:
                 key = f" [{r['obj_key']}]" if r["obj_key"] else ""
-                print(f"{r['id']}  {r['status']:<10} {_when(r['created_at'])}  {r['service']}.{r['handler']}{key}")
+                ns = "" if r["namespace"] == "default" else f"  ({r['namespace']})"
+                print(f"{r['id']}  {r['status']:<10} {_when(r['created_at'])}  {r['service']}.{r['handler']}{key}{ns}")
             if not rows:
                 print("no invocations")
         elif c == "show":
@@ -136,16 +241,16 @@ async def _command(args) -> None:
         elif c == "restart":
             print(await rt.restart(args.id))
         elif c == "audit":
-            for e in await rt.audit_log(target=args.target, limit=args.limit):
+            for e in await rt.audit_log(target=args.target, actor=args.actor, namespace=every, limit=args.limit):
                 at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["at"]))
                 print(f"{at}  {e['actor']:<16} {e['role'] or '':<9} {e['action']:<28} {e['target'] or ''}")
         elif c == "resolve-step":
             await rt.resolve_step(args.id, args.entry, args.action, value=_json(args.value), message=args.message or "")
             print("recorded; the invocation continues")
         elif c == "counts":
-            _show(await rt.counts())
+            _show(await rt.counts(every))
         elif c == "state":
-            _show(await rt.get_state(args.service, args.key))
+            _show(await rt.get_state(args.service, args.key, namespace=_one(args)))
         elif c == "limits":
             rows = await rt.limits()
             for r in rows:
@@ -164,9 +269,55 @@ async def _command(args) -> None:
         elif c == "limit-rm":
             print("removed" if await rt.remove_limit(args.scope) else "there was no such limit")
         elif c == "purge":
-            print(f"removed {await rt.purge(args.older_than * 86400)} invocations")
-    finally:
-        rt.close()
+            print(f"removed {await rt.purge(args.older_than * 86400, namespace=every)} invocations")
+        elif c == "purge-audit":
+            print(f"removed {await rt.purge_audit(args.older_than * 86400)} audit entries")
+        elif c == "erase":
+            out = await rt.erase(args.service, args.key, namespace=_one(args))
+            print(f"erased {out['invocations']} invocations and the state of {args.service}/{args.key}")
+        elif c == "namespaces":
+            for n in await rt.namespaces():
+                print(n)
+        elif c == "tail":
+            async for e in rt.stream(args.id, after=args.after):
+                data = e["data"]
+                if not args.json and isinstance(data, dict) and data.get("type") == "text":
+                    print(data.get("text", ""), end="", flush=True)
+                else:
+                    print(json.dumps(e if args.json else data, default=str), flush=True)
+            print()
+        elif c == "bulk":
+            out = await rt.bulk(args.action, status=args.status, service=args.service, handler=args.handler,
+                                key=args.key, namespace=every, limit=args.limit, dry_run=args.dry_run)
+            if args.dry_run:
+                print(f"{out['matched']} would be changed" + (" (and more: raise --limit)" if out["more"] else ""))
+            else:
+                print(f"{out['changed']} of {out['matched']} changed" + ("; there are more: run it again" if out["more"] else ""))
+        elif c == "alerts":
+            rows = await rt.alerts(namespace=every, limit=args.limit)
+            for a in rows:
+                state = "sent" if a["sent_at"] else (f"waiting, tried {a['attempts']}" if a["attempts"] < 8 else "given up")
+                print(f"{_when(a['at'])}  {a['kind']:<7} {a['invocation_id']}  {a['service']}.{a['handler']}  [{state}]  {a['reason'] or ''}"[:200])
+            if not rows:
+                print("no alerts")
+        elif c == "schedules":
+            rows = await rt.schedules(every)
+            for r in rows:
+                when = r["cron"] + (f" ({r['tz']})" if r["tz"] else "") if r["cron"] else f"every {r['every']:g}s"
+                nxt = "paused" if r["paused"] else "next " + _when(r["next_at"])
+                print(f"{r['name']:<24} {r['service']}.{r['handler']:<20} {when:<28} {nxt}")
+            if not rows:
+                print("no schedules")
+        elif c == "schedule-set":
+            await rt.schedule(args.name, args.target, cron=args.cron, every=_every(args.every), input=_json(args.input),
+                              key=args.key, tz=args.tz, overlap=args.overlap, limits=args.limit, namespace=_one(args))
+            print("schedule set")
+        elif c == "schedule-rm":
+            print("removed" if await rt.unschedule(args.name, namespace=_one(args)) else "there was no such schedule")
+        elif c == "schedule-pause":
+            print("paused" if await rt.pause_schedule(args.name, namespace=_one(args)) else "there was no such schedule")
+        elif c == "schedule-resume":
+            print("resumed" if await rt.resume_schedule(args.name, namespace=_one(args)) else "there was no such schedule")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -178,12 +329,17 @@ def main(argv: list[str] | None = None) -> None:
         if store:
             s.add_argument("--db", help="store address, e.g. sqlite:///runs.db or postgresql://... (or VSRT_DATABASE_URL)")
             s.add_argument("--app", help="application as module:attribute, instead of --db")
+            s.add_argument("--namespace", help="the namespace to work in. Lists, counts, bulk and purge cover every namespace unless one is named; "
+                                "commands about one key or schedule use 'default'")
         return s
 
     s = add("worker", "run handlers", store=False)
     s.add_argument("app", help="application as module:attribute (attribute defaults to rt)")
     s.add_argument("--concurrency", type=int, default=20)
     s.add_argument("--lease", type=float, default=30.0, help="seconds before a silent worker's work is taken over")
+    s.add_argument("--namespace", action="append", help="only take work from this namespace; may be repeated")
+    s.add_argument("--health-port", type=int, help="answer GET / with 200 while the worker is running, for a liveness probe")
+    s.add_argument("--health-host", default="0.0.0.0")
 
     s = add("serve", "serve the HTTP API", store=False)
     s.add_argument("app")
@@ -204,10 +360,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--delay", type=float)
     s.add_argument("--limit", action="append", help="a scope whose limits apply; may be repeated")
     s.add_argument("--wait", type=float, help="wait this many seconds for the result")
+    s.add_argument("--namespace")
 
     s = add("ls", "list invocations")
     s.add_argument("--status")
     s.add_argument("--service")
+    s.add_argument("--handler")
     s.add_argument("--key")
     s.add_argument("--limit", type=int, default=50)
     for name, help_ in (("show", "show one invocation"), ("journal", "show what an invocation has done"),
@@ -229,8 +387,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--value", help="JSON result, for complete")
     s.add_argument("--message", help="reason, for fail")
     add("counts", "count invocations by status")
-    s = add("audit", "show who changed what through the HTTP API")
-    s.add_argument("--target", help="an invocation id or a limit's scope")
+    s = add("audit", "show who changed what, through the HTTP API, this command or Python")
+    s.add_argument("--target", help="an invocation id, a limit's scope or a schedule's name")
+    s.add_argument("--actor")
     s.add_argument("--limit", type=int, default=50)
     s = add("state", "show the state of a key")
     s.add_argument("service")
@@ -244,6 +403,57 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("scope")
     s = add("purge", "remove ended invocations")
     s.add_argument("--older-than", type=float, required=True, help="days")
+    s = add("purge-audit", "remove old audit entries")
+    s.add_argument("--older-than", type=float, required=True, help="days")
+    s = add("erase", "remove everything kept for one key: its ended invocations, journals, state and promises")
+    s.add_argument("service")
+    s.add_argument("key")
+    add("namespaces", "list the namespaces in use")
+    s = add("tail", "follow what an invocation sends with ctx.emit, e.g. a model's words")
+    s.add_argument("id")
+    s.add_argument("--after", type=int, default=0, help="start after this event number")
+    s.add_argument("--json", action="store_true", help="print every event whole")
+    s = add("bulk", "act on every invocation that matches")
+    s.add_argument("action", choices=["resume", "pause", "cancel", "kill", "restart"])
+    s.add_argument("--status", required=True, help="e.g. paused, failed, suspended")
+    s.add_argument("--service")
+    s.add_argument("--handler")
+    s.add_argument("--key")
+    s.add_argument("--limit", type=int, default=1000)
+    s.add_argument("--dry-run", action="store_true", help="only count what would change")
+    s = add("alerts", "list the alerts raised for failed and paused invocations")
+    s.add_argument("--limit", type=int, default=50)
+    add("schedules", "list the schedules")
+    s = add("schedule-set", "start a handler on a schedule (needs --app for handlers written in Python)")
+    s.add_argument("name")
+    s.add_argument("target", help="service.handler")
+    s.add_argument("--cron", help="five fields, e.g. '0 7 * * mon-fri'")
+    s.add_argument("--every", help="a fixed gap, e.g. 30s, 5m, 2h")
+    s.add_argument("--tz", help="time zone for --cron, e.g. Europe/London (default UTC)")
+    s.add_argument("--input", help="JSON")
+    s.add_argument("--key")
+    s.add_argument("--overlap", choices=["allow", "skip"], default="allow")
+    s.add_argument("--limit", action="append")
+    for name, help_ in (("schedule-rm", "remove a schedule"), ("schedule-pause", "hold a schedule"),
+                        ("schedule-resume", "carry on with a held schedule, from now")):
+        add(name, help_).add_argument("name")
+    s = sub.add_parser("keygen", help="make an encryption key for VSRT_ENCRYPTION_KEYS")
+    s.add_argument("--name", default=time.strftime("k%Y%m%d"))
+    s = sub.add_parser("source-sqs", help="start a handler for every message on an SQS queue")
+    s.add_argument("app")
+    s.add_argument("queue_url")
+    s.add_argument("target", help="service.handler")
+    s.add_argument("--namespace")
+    s.add_argument("--wait-seconds", type=int, default=20)
+    s = sub.add_parser("source-kafka", help="start a handler for every record on Kafka topics")
+    s.add_argument("app")
+    s.add_argument("target", help="service.handler")
+    s.add_argument("--brokers", required=True)
+    s.add_argument("--group", required=True)
+    s.add_argument("--topic", action="append", required=True)
+    s.add_argument("--namespace")
+    s.add_argument("--offset-reset", default="earliest")
+    s.add_argument("--option", action="append", help="extra consumer setting as name=value; may be repeated")
 
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -252,6 +462,11 @@ def main(argv: list[str] | None = None) -> None:
             asyncio.run(_worker(args))
         elif args.command == "serve":
             _serve(args)
+        elif args.command in ("source-sqs", "source-kafka"):
+            asyncio.run(_source(args))
+        elif args.command == "keygen":
+            import base64
+            print(f"{args.name}:{base64.b64encode(os.urandom(32)).decode()}")
         else:
             asyncio.run(_command(args))
     except KeyboardInterrupt:
