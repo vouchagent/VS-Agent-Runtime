@@ -478,7 +478,11 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
         import html
         approval_id = request.path_params["id"]
         q = request.query_params
-        form = await request.form() if request.method == "POST" else q
+        if request.method == "POST":
+            from urllib.parse import parse_qsl
+            form = dict(parse_qsl((await request.body()).decode("utf-8", "replace"), keep_blank_values=True))
+        else:
+            form = q
         who, sig = form.get("who", ""), form.get("sig", "")
         if not runtime.link_valid(approval_id, who, sig):
             return page("Not valid", "<h1>This link is not valid</h1><p>It may be incomplete or made up.</p>", 403)
