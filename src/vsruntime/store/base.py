@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from ..errors import Conflict, LeaseLost, NotFound
+from .features import Features, check_tags
 
 TERMINAL = ("completed", "failed", "cancelled", "killed")
 _TERMINAL_SQL = "('completed','failed','cancelled','killed')"
@@ -210,11 +211,83 @@ MIGRATIONS: dict[int, list[str]] = {
             PRIMARY KEY (service, handler)
         )""",
     ],
+    4: [
+        "ALTER TABLE vsrt_invocations ADD COLUMN tags TEXT",
+        "ALTER TABLE vsrt_invocations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE vsrt_invocations ADD COLUMN budget TEXT",
+        "ALTER TABLE vsrt_invocations ADD COLUMN tokens_in BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE vsrt_invocations ADD COLUMN tokens_out BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE vsrt_invocations ADD COLUMN cost DOUBLE PRECISION NOT NULL DEFAULT 0",
+        "ALTER TABLE vsrt_alerts ADD COLUMN detail TEXT",
+        """CREATE TABLE IF NOT EXISTS vsrt_tags (
+            invocation_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (invocation_id, name)
+        )""",
+        "CREATE INDEX IF NOT EXISTS vsrt_tags_find ON vsrt_tags (name, value)",
+        """CREATE TABLE IF NOT EXISTS vsrt_approvals (
+            id TEXT PRIMARY KEY,
+            invocation_id TEXT NOT NULL,
+            idx INTEGER NOT NULL,
+            namespace TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT,
+            assignees TEXT,
+            status TEXT NOT NULL,
+            level INTEGER NOT NULL DEFAULT 0,
+            signal TEXT NOT NULL,
+            escalation TEXT,
+            escalate_at DOUBLE PRECISION,
+            history TEXT,
+            created_at DOUBLE PRECISION NOT NULL,
+            due_at DOUBLE PRECISION,
+            decided_at DOUBLE PRECISION,
+            decided_by TEXT,
+            comment TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS vsrt_appr_open ON vsrt_approvals (status, namespace, created_at)",
+        "CREATE INDEX IF NOT EXISTS vsrt_appr_inv ON vsrt_approvals (invocation_id)",
+        "CREATE INDEX IF NOT EXISTS vsrt_appr_due ON vsrt_approvals (escalate_at) WHERE status='open' AND escalate_at IS NOT NULL",
+        """CREATE TABLE IF NOT EXISTS vsrt_sessions (
+            namespace TEXT NOT NULL,
+            id TEXT NOT NULL,
+            summary TEXT,
+            summary_upto INTEGER NOT NULL DEFAULT 0,
+            next_seq INTEGER NOT NULL DEFAULT 1,
+            retention DOUBLE PRECISION,
+            created_at DOUBLE PRECISION NOT NULL,
+            updated_at DOUBLE PRECISION NOT NULL,
+            PRIMARY KEY (namespace, id)
+        )""",
+        """CREATE TABLE IF NOT EXISTS vsrt_session_msgs (
+            namespace TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            data TEXT,
+            at DOUBLE PRECISION NOT NULL,
+            PRIMARY KEY (namespace, session_id, seq)
+        )""",
+        """CREATE TABLE IF NOT EXISTS vsrt_budgets (
+            scope TEXT PRIMARY KEY,
+            period TEXT NOT NULL,
+            max_tokens BIGINT,
+            max_cost DOUBLE PRECISION
+        )""",
+        """CREATE TABLE IF NOT EXISTS vsrt_usage (
+            scope TEXT NOT NULL,
+            window_start DOUBLE PRECISION NOT NULL,
+            tokens_in BIGINT NOT NULL DEFAULT 0,
+            tokens_out BIGINT NOT NULL DEFAULT 0,
+            cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, window_start)
+        )""",
+    ],
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
 _SEALED_INV = ("input", "result", "error")
-_PLAIN_INV = ("headers", "limits")
+_PLAIN_INV = ("headers", "limits", "tags", "budget")
 _JSON_ENTRY = ("data", "value", "error")
 SEALED = "enc:"
 
@@ -243,7 +316,7 @@ class Tx:
         return self._cur.rowcount
 
 
-class SqlStore:
+class SqlStore(Features):
     # Clause that locks the selected rows (empty where the whole database is locked).
     for_update = ""
     # Clause for the claim query: lock the rows, skip those another worker holds.
@@ -346,16 +419,20 @@ class SqlStore:
         n = t.x(
             """INSERT INTO vsrt_invocations
                (id, service, handler, obj_key, exclusive, status, input, headers, idempotency_key, limits,
-                parent_id, order_at, next_run_at, created_at, updated_at, handler_version, namespace, retention)
-               VALUES (?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                parent_id, order_at, next_run_at, created_at, updated_at, handler_version, namespace, retention,
+                tags, budget)
+               VALUES (?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
             (
                 inv["id"], inv["service"], inv["handler"], inv.get("obj_key"), int(bool(inv.get("exclusive"))),
                 self._d(inv.get("input")), _dumps(inv.get("headers")), idem, _dumps(inv.get("limits") or None),
                 inv.get("parent_id"), run_at, run_at, now, now, inv.get("version"),
                 inv.get("namespace") or "default", inv.get("retention"),
+                _dumps(check_tags(inv.get("tags")) or None), _dumps(inv.get("budget")),
             ),
         )
         if n:
+            if inv.get("tags"):
+                self._index_tags(t, inv["id"], check_tags(inv["tags"]))
             for scope in inv.get("limits") or ():
                 t.x("INSERT INTO vsrt_inv_scopes (scope, invocation_id) VALUES (?,?) ON CONFLICT DO NOTHING",
                     (scope, inv["id"]))
@@ -556,12 +633,16 @@ class SqlStore:
     def put_entry(self, inv_id: str, epoch: int, idx: int, kind: str, name: str, status: str, now: float, *,
                   data: Any = None, value: Any = None, error: Any = None,
                   state_ops: list | None = None, child: dict | None = None,
-                  signal: dict | None = None) -> tuple[dict, dict]:
+                  signal: dict | None = None, tags: dict | None = None, approval: dict | None = None,
+                  session: dict | None = None, usage: dict | None = None) -> tuple[dict, dict]:
         """Write one journal entry, with whatever must happen in the same transaction.
 
         ``state_ops`` change the key's state; ``child`` creates another
         invocation; ``signal`` delivers a signal to another invocation. Because
-        they commit with the entry, each happens exactly once.
+        they commit with the entry, each happens exactly once. So do ``tags``,
+        an ``approval`` to open, a ``session`` change and the ``usage`` (tokens
+        and cost) the step spent; the flags returned say, under ``budget``,
+        why the invocation must stop spending, if it must.
         """
         with self._tx() as t:
             row = self._guard(t, inv_id, epoch)
@@ -589,7 +670,16 @@ class SqlStore:
             if signal is not None:
                 self._signal(t, signal["to"], signal["name"], signal.get("payload"), signal.get("error"),
                              now, f"{inv_id}:{idx}", missing_ok=True)
-            return entry, self._flags(row)
+            if tags:
+                self._set_tags(t, inv_id, check_tags(tags))
+            if approval is not None:
+                self._open_approval(t, row, idx, approval, now)
+            if session is not None:
+                self._session_apply(t, row, session, now)
+            flags = self._flags(row)
+            if usage:
+                flags["budget"] = self._add_usage(t, row, usage, now)
+            return entry, flags
 
     def state_read(self, inv_id: str, epoch: int, idx: int, name: str | None, now: float) -> tuple[dict, dict]:
         """Read one state value (or, with no name, the list of names) and journal what was read."""
@@ -702,12 +792,12 @@ class SqlStore:
                 (run_at, 1 if failed else 0, self._d(error), now, inv_id),
             )
 
-    def _alert(self, t: Tx, row: dict, kind: str, reason: str | None, now: float) -> None:
+    def _alert(self, t: Tx, row: dict, kind: str, reason: str | None, now: float, detail: Any = None) -> None:
         """Note that an invocation needs attention. Written with the change itself, sent later."""
-        t.x("INSERT INTO vsrt_alerts (id, at, kind, invocation_id, namespace, service, handler, reason, next_try) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+        t.x("INSERT INTO vsrt_alerts (id, at, kind, invocation_id, namespace, service, handler, reason, next_try, detail) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (uuid.uuid4().hex, now, kind, row["id"], row.get("namespace") or "default", row["service"],
-             row["handler"], (reason or "")[:500], now))
+             row["handler"], (reason or "")[:500], now, _dumps(detail)))
 
     def pause_running(self, inv_id: str, epoch: int, reason: str, now: float, *, alert: bool = True) -> None:
         with self._tx() as t:
@@ -721,13 +811,17 @@ class SqlStore:
             )
 
     def finish(self, inv_id: str, epoch: int, status: str, result: Any, error: Any, now: float,
-               parent_id: str | None = None) -> None:
+               parent_id: str | None = None, events: tuple | list = ()) -> None:
+        """End the invocation. ``events`` are the kinds of ending some sink wants to be told about."""
         with self._tx() as t:
             if parent_id:
                 self._lock(t, parent_id)
             row = self._guard(t, inv_id, epoch)
+            self._close_approvals(t, inv_id, "cancelled", now)
             if status == "failed":
                 self._alert(t, row, "failed", (error or {}).get("code") or "failed", now)
+            elif status in events:
+                self._alert(t, row, status, None, now)
             t.x(
                 "UPDATE vsrt_invocations SET status=?, result=?, error=?, lease_owner=NULL, lease_expires_at=NULL, "
                 "completed_at=?, updated_at=? WHERE id=?",
@@ -829,6 +923,7 @@ class SqlStore:
         row = self._lock(t, inv_id)
         if row is None or row["status"] in TERMINAL:
             return False
+        self._close_approvals(t, inv_id, "cancelled", now)
         t.x(
             "UPDATE vsrt_invocations SET status='killed', epoch=epoch+1, lease_owner=NULL, lease_expires_at=NULL, "
             "wake_at=NULL, error=?, completed_at=?, updated_at=? WHERE id=?",
@@ -934,8 +1029,24 @@ class SqlStore:
 
     def list(self, *, status: str | None = None, service: str | None = None, key: str | None = None,
              parent: str | None = None, namespaces: list[str] | None = None, handler: str | None = None,
+             tags: dict | None = None, q: str | None = None,
              limit: int = 100, offset: int = 0) -> list[dict]:
+        """Invocations, newest first. ``tags`` keeps those carrying every one of the tags given
+        (a value of ``None`` or ``"*"`` means any value); ``q`` looks for a text in the id, key,
+        handler and tag values."""
         where, params = [], []
+        for name, value in (tags or {}).items():
+            if value is None or value == "*":
+                where.append("id IN (SELECT invocation_id FROM vsrt_tags WHERE name=?)")
+                params.append(name)
+            else:
+                where.append("id IN (SELECT invocation_id FROM vsrt_tags WHERE name=? AND value=?)")
+                params += [name, str(value)]
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(id LIKE ? ESCAPE '\\' OR obj_key LIKE ? ESCAPE '\\' OR handler LIKE ? ESCAPE '\\' OR service LIKE ? ESCAPE '\\' "
+                         "OR id IN (SELECT invocation_id FROM vsrt_tags WHERE value LIKE ? ESCAPE '\\'))")
+            params += [like] * 5
         if namespaces is not None:
             if not namespaces:
                 return []
@@ -1042,7 +1153,7 @@ class SqlStore:
 
     def _delete(self, t: Tx, ids: list[str]) -> int:
         marks = ",".join("?" * len(ids))
-        for table_ in ("vsrt_journal", "vsrt_signals", "vsrt_inv_scopes", "vsrt_stream"):
+        for table_ in ("vsrt_journal", "vsrt_signals", "vsrt_inv_scopes", "vsrt_stream", "vsrt_tags", "vsrt_approvals"):
             t.x(f"DELETE FROM {table_} WHERE invocation_id IN ({marks})", ids)
         return t.x(f"DELETE FROM vsrt_invocations WHERE id IN ({marks})", ids)
 
@@ -1069,6 +1180,7 @@ class SqlStore:
 
     def purge_due(self, now: float) -> int:
         """Remove one batch of ended invocations whose own retention time has passed."""
+        self.purge_sessions(now)
         return self._purge("completed_at IS NOT NULL AND retention IS NOT NULL AND completed_at + retention < ?",
                            (now,), once=True)
 
@@ -1192,6 +1304,7 @@ class SqlStore:
                     (now + min(3600.0, 30.0 * 2 ** r["attempts"]), r["id"]))
             for r in rows:
                 r["sent_to"] = _loads(r["sent_to"]) or []
+                r["detail"] = _loads(r.get("detail"))
             return rows
 
     def alert_sent(self, alert_id: str, sent_to: list[str], done: bool, now: float) -> None:
@@ -1202,6 +1315,8 @@ class SqlStore:
     def alerts(self, *, namespaces: list[str] | None = None, limit: int = 100) -> list[dict]:
         with self._tx() as t:
             rows = t.q("SELECT * FROM vsrt_alerts ORDER BY at DESC LIMIT ?", (limit * 5,))
+        for r in rows:
+            r["detail"] = _loads(r.get("detail"))
         return [r for r in rows if namespaces is None or r["namespace"] in namespaces][:limit]
 
     def prune_alerts(self, before: float) -> int:

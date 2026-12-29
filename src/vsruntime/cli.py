@@ -196,6 +196,14 @@ def _every(text: str | None) -> float | None:
         raise SystemExit(f"not a length of time: {text} (use e.g. 30s, 5m, 2h, 1d)")
 
 
+def _tags(items) -> dict:
+    out = {}
+    for item in items or []:
+        name, _, value = item.partition(":")
+        out[name] = value
+    return out
+
+
 async def _run_command(rt: Runtime, args) -> None:
     if True:
         c = args.command
@@ -203,7 +211,8 @@ async def _run_command(rt: Runtime, args) -> None:
         if c == "invoke":
             inv_id = await rt.submit(args.target, _json(args.input), key=args.key,
                                      idempotency_key=args.idempotency_key, delay=args.delay, limits=args.limit,
-                                     namespace=_one(args))
+                                     namespace=_one(args), tags=_tags(args.tag) or None,
+                                     budget={k: v for k, v in (("tokens", args.budget_tokens), ("cost", args.budget_cost)) if v is not None} or None)
             if args.wait is None:
                 print(inv_id)
             else:
@@ -215,11 +224,13 @@ async def _run_command(rt: Runtime, args) -> None:
                 _show({k: row[k] for k in ("id", "status", "result", "error")})
         elif c == "ls":
             rows = await rt.list(status=args.status, service=args.service, handler=args.handler, key=args.key,
-                                 limit=args.limit, namespace=every)
+                                 limit=args.limit, namespace=every, tags={k: (v or "*") for k, v in _tags(args.tag).items()} or None,
+                                 q=args.q)
             for r in rows:
                 key = f" [{r['obj_key']}]" if r["obj_key"] else ""
                 ns = "" if r["namespace"] == "default" else f"  ({r['namespace']})"
-                print(f"{r['id']}  {r['status']:<10} {_when(r['created_at'])}  {r['service']}.{r['handler']}{key}{ns}")
+                tg = "  " + " ".join(f"{k}:{v}" for k, v in (r.get("tags") or {}).items()) if r.get("tags") else ""
+                print(f"{r['id']}  {r['status']:<10} {_when(r['created_at'])}  {r['service']}.{r['handler']}{key}{ns}{tg}")
             if not rows:
                 print("no invocations")
         elif c == "show":
@@ -303,6 +314,42 @@ async def _run_command(rt: Runtime, args) -> None:
                 print(f"{_when(a['at'])}  {a['kind']:<7} {a['invocation_id']}  {a['service']}.{a['handler']}  [{state}]  {a['reason'] or ''}"[:200])
             if not rows:
                 print("no alerts")
+        elif c == "approvals":
+            who = [args.as_] if args.as_ else None
+            rows = await rt.approvals(status=None if args.all else "open", namespace=every, identities=who, limit=args.limit)
+            for a in rows:
+                print(f"{a['id']}  {a['status']:<9} {_when(a['created_at'])}  {a['title']}  -> {', '.join(a['assignees']) or 'anyone'}")
+            if not rows:
+                print("nothing waiting for a decision")
+        elif c in ("approve", "reject"):
+            done = await rt.decide_approval(args.id, "approved" if c == "approve" else "rejected", by=args.by, comment=args.comment)
+            print(f"{done['status']}: {done['title']}")
+        elif c == "delegate":
+            done = await rt.delegate_approval(args.id, args.to, by=args.by)
+            print("now with " + ", ".join(done["assignees"]))
+        elif c == "sessions":
+            for s_ in await rt.sessions(namespace=every, limit=args.limit):
+                print(f"{s_['id']:<32} {s_['messages']:>5} messages  {_when(s_['updated_at'])}")
+        elif c == "session":
+            if args.erase:
+                print(json.dumps(await rt.erase_session(args.id, namespace=_one(args))))
+            else:
+                _show(await rt.session_history(args.id, namespace=_one(args), limit=args.limit))
+        elif c == "budgets":
+            rows = await rt.budgets()
+            for b in rows:
+                used = b["used"]
+                print(f"{b['scope']:<32} per {b['period']:<6} tokens {used['tokens_in'] + used['tokens_out']}/{b['max_tokens'] or '-'}  cost {used['cost']:.4f}/{b['max_cost'] or '-'}")
+            if not rows:
+                print("no budgets")
+        elif c == "budget-set":
+            await rt.set_budget(args.scope, tokens=args.tokens, cost=args.cost, period=args.period)
+            print("budget set")
+        elif c == "budget-rm":
+            print("removed" if await rt.remove_budget(args.scope) else "there was no such budget")
+        elif c == "usage":
+            for u in await rt.usage(args.scope, namespace=every):
+                print(f"{u['scope']:<32} {_when(u['window_start'])}  in {u['tokens_in']}  out {u['tokens_out']}  cost {u['cost']:.4f}")
         elif c == "schedules":
             rows = await rt.schedules(every)
             for r in rows:
@@ -364,12 +411,17 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--limit", action="append", help="a scope whose limits apply; may be repeated")
     s.add_argument("--wait", type=float, help="wait this many seconds for the result")
     s.add_argument("--namespace")
+    s.add_argument("--tag", action="append", help="name:value to find the invocation by; may be repeated")
+    s.add_argument("--budget-tokens", type=int, help="pause the invocation when its model calls use this many tokens")
+    s.add_argument("--budget-cost", type=float, help="pause the invocation when its model calls cost this much")
 
     s = add("ls", "list invocations")
     s.add_argument("--status")
     s.add_argument("--service")
     s.add_argument("--handler")
     s.add_argument("--key")
+    s.add_argument("--tag", action="append", help="name:value, or just name for any value; may be repeated")
+    s.add_argument("-q", "--q", help="search ids, keys, handlers and tag values")
     s.add_argument("--limit", type=int, default=50)
     for name, help_ in (("show", "show one invocation"), ("journal", "show what an invocation has done"),
                         ("cancel", "ask an invocation to stop and undo"), ("kill", "end an invocation at once"),
@@ -427,6 +479,35 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--dry-run", action="store_true", help="only count what would change")
     s = add("alerts", "list the alerts raised for failed and paused invocations")
     s.add_argument("--limit", type=int, default=50)
+    s = add("approvals", "list what is waiting for a person's decision")
+    s.add_argument("--as", dest="as_", help="only those this name (or group) may decide")
+    s.add_argument("--all", action="store_true", help="include decided ones")
+    s.add_argument("--limit", type=int, default=50)
+    for name, help_ in (("approve", "approve a request"), ("reject", "reject a request")):
+        s = add(name, help_)
+        s.add_argument("id")
+        s.add_argument("--by", default=os.environ.get("USER", "cli"))
+        s.add_argument("--comment")
+    s = add("delegate", "hand an approval to someone else")
+    s.add_argument("id")
+    s.add_argument("to", nargs="+")
+    s.add_argument("--by", default=os.environ.get("USER", "cli"))
+    s = add("sessions", "list conversation sessions")
+    s.add_argument("--limit", type=int, default=50)
+    s = add("session", "show, or with --erase remove, one conversation session")
+    s.add_argument("id")
+    s.add_argument("--limit", type=int)
+    s.add_argument("--erase", action="store_true")
+    add("budgets", "list spending budgets and what is used")
+    s = add("budget-set", "limit tokens or cost under a scope, e.g. namespace:acme or tenant:*")
+    s.add_argument("scope")
+    s.add_argument("--tokens", type=int)
+    s.add_argument("--cost", type=float)
+    s.add_argument("--period", default="day", choices=["hour", "day", "week", "month", "total"])
+    s = add("budget-rm", "remove a budget")
+    s.add_argument("scope")
+    s = add("usage", "show tokens and cost by hour")
+    s.add_argument("--scope")
     add("schedules", "list the schedules")
     s = add("schedule-set", "start a handler on a schedule (needs --app for handlers written in Python)")
     s.add_argument("name")

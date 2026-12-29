@@ -35,7 +35,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from .errors import Conflict, InvocationFailed, LeaseLost, NotFound, TerminalError
+from .errors import Conflict, InvocationFailed, LeaseLost, NotAllowed, NotFound, TerminalError
 from .runtime import Runtime, acting_as
 from .store import TERMINAL
 
@@ -56,6 +56,7 @@ class Access:
 
     def __init__(self, entries: list[dict]):
         self._by_digest: dict[str, tuple[str, str, tuple | None]] = {}
+        self._groups: dict[str, list[str]] = {}
         for e in entries:
             role = e.get("role", "admin")
             if role not in ROLES:
@@ -72,6 +73,7 @@ class Access:
             if spaces != "*" and (not isinstance(spaces, list) or not spaces):
                 raise ValueError(f"token '{e['name']}': namespaces is a list of names, or \"*\" for all")
             self._by_digest[digest] = (e["name"], role, None if spaces == "*" else tuple(spaces))
+            self._groups[e["name"]] = [str(g) for g in e.get("groups") or []]
 
     @classmethod
     def single(cls, token: str) -> "Access":
@@ -82,6 +84,10 @@ class Access:
         with open(path) as f:
             doc = json.load(f)
         return cls(doc["tokens"] if isinstance(doc, dict) else doc)
+
+    def identities(self, name: str) -> list[str]:
+        """Who a token's holder is, for approvals: their name and the groups the token lists."""
+        return [name, *self._groups.get(name, [])]
 
     def who(self, header: str) -> tuple[str, str, tuple | None] | None:
         if not header.startswith("Bearer "):
@@ -94,7 +100,7 @@ class Access:
         return found
 
 
-_PUBLIC = ("id", "namespace", "service", "handler", "handler_version", "obj_key", "status", "input", "headers", "result", "error", "attempt",
+_PUBLIC = ("tags", "generation", "tokens_in", "tokens_out", "cost", "budget", "id", "namespace", "service", "handler", "handler_version", "obj_key", "status", "input", "headers", "result", "error", "attempt",
            "idempotency_key", "limits", "parent_id", "pause_reason", "cancel_requested", "next_run_at", "wake_at",
            "retention", "created_at", "updated_at", "completed_at")
 
@@ -187,6 +193,8 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
                 return JSONResponse({"error": "lease_lost"}, status_code=409)
             except Conflict as exc:
                 return JSONResponse({"error": str(exc)}, status_code=409)
+            except NotAllowed as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             except (ValueError, TypeError, KeyError) as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             except TerminalError as exc:
@@ -241,10 +249,21 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
 
     async def invoke(request: Request):
         p, q = request.path_params, request.query_params
+        budget = {k: v for k, v in (("tokens", number(request, "budget_tokens")), ("cost", number(request, "budget_cost")))
+                  if v is not None} or None
+        if budget and "tokens" in budget:
+            budget["tokens"] = int(budget["tokens"])
+        tags = {}
+        for raw in q.getlist("tag"):
+            name, sep, value = raw.partition(":")
+            if not sep:
+                raise ValueError("a tag is given as ?tag=name:value")
+            tags[name] = value
         inv_id = await runtime.submit(
             (p["service"], p["handler"]), await body(request), key=q.get("key"),
             idempotency_key=request.headers.get("idempotency-key"), delay=number(request, "delay"),
             limits=q.getlist("limit") or None, namespace=space(request), retention=number(request, "retention"),
+            tags=tags or None, budget=budget,
         )
         return await waited(request, inv_id, number(request, "wait"))
 
@@ -259,9 +278,35 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
         f = filters(request)
         if f["key"] is not None:
             ns = [space(request)]
-        rows = await runtime.list(**f, parent=q.get("parent"), namespace=ns,
+        tags = {}
+        for raw in q.getlist("tag"):                       # ?tag=customer:acme (that value) or ?tag=customer (any value)
+            name, sep, value = raw.partition(":")
+            tags[name] = value if sep else "*"
+        rows = await runtime.list(**f, parent=q.get("parent"), namespace=ns, tags=tags or None, q=q.get("q") or None,
                                   limit=min(int(q.get("limit", 100)), 1000), offset=int(q.get("offset", 0)))
         return JSONResponse({"invocations": [_view(r) for r in rows]})
+
+    async def change_tags(request: Request):
+        inv_id = request.path_params["id"]
+        await own(request, inv_id)
+        doc = await body(request) or {}
+        tags = await runtime.tag(inv_id, doc["set"]) if doc.get("set") else None
+        if doc.get("remove"):
+            tags = await runtime.untag(inv_id, *doc["remove"])
+        return JSONResponse({"tags": tags if tags is not None else (await runtime.get(inv_id)).get("tags")})
+
+    async def tag_names(request: Request):
+        name = request.path_params.get("name")
+        if name:
+            return JSONResponse({"values": await runtime.tag_values(name, spaces(request))})
+        return JSONResponse({"tags": await runtime.tag_names(spaces(request))})
+
+    async def invocation_budget(request: Request):
+        inv_id = request.path_params["id"]
+        await own(request, inv_id)
+        doc = await body(request) or {}
+        await runtime.set_invocation_budget(inv_id, tokens=doc.get("tokens"), cost=doc.get("cost"))
+        return JSONResponse({"invocation": _view(await runtime.get(inv_id))})
 
     async def get_invocation(request: Request):
         return await waited(request, request.path_params["id"], number(request, "wait"), started=200)
@@ -359,6 +404,180 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
         if request.method == "DELETE":
             return JSONResponse({"erased": await runtime.erase(p["service"], p["key"], namespace=space(request))})
         return JSONResponse({"state": await runtime.get_state(p["service"], p["key"], namespace=space(request))})
+
+    # ------------------------------------------------------------------- MCP
+
+    async def mcp_endpoint(request: Request):
+        """MCP over Streamable HTTP: JSON-RPC in a POST, JSON out. No server-sent streams."""
+        if request.method != "POST":
+            return Response("this server answers POST only", status_code=405, headers={"Allow": "POST"})
+        from .mcp import MCPServer
+        if not hasattr(runtime, "_mcp"):
+            runtime._mcp = MCPServer(runtime)
+        raw = await body(request)
+        ns, mine = space(request), request.state.spaces
+        if isinstance(raw, list):
+            replies = [r for r in [await runtime._mcp.handle(m, ns, mine) for m in raw] if r is not None]
+            return JSONResponse(replies) if replies else Response(status_code=202)
+        reply = await runtime._mcp.handle(raw, ns, mine)
+        return JSONResponse(reply) if reply is not None else Response(status_code=202)
+
+    # ------------------------------------------------- approvals and sessions
+
+    def who_is(request: Request) -> list[str] | None:
+        """Who the caller is for approvals: None for an administrator, who may decide any."""
+        if request.state.role == "admin":
+            return None
+        return access.identities(request.state.actor) if access is not None else [request.state.actor]
+
+    async def own_approval(request: Request, approval_id: str) -> dict:
+        a = await runtime.get_approval(approval_id)
+        mine = request.state.spaces
+        if mine is not None and a["namespace"] not in mine:
+            raise NotFound(approval_id)
+        return a
+
+    async def list_approvals(request: Request):
+        q = request.query_params
+        who = who_is(request)                              # None for an administrator, who may decide any
+        rows = await runtime.approvals(status=q.get("status", "open") or None, namespace=spaces(request),
+                                       identities=who if q.get("mine") in ("1", "true") else None,
+                                       invocation=q.get("invocation"), limit=min(int(q.get("limit", 100)), 500),
+                                       offset=int(q.get("offset", 0)))
+        return JSONResponse({"approvals": rows, "you": who if who is not None else "any"})
+
+    async def get_approval(request: Request):
+        return JSONResponse({"approval": await own_approval(request, request.path_params["id"])})
+
+    async def approval_action(request: Request):
+        approval_id, action = request.path_params["id"], request.path_params["action"]
+        await own_approval(request, approval_id)
+        doc = await body(request) or {}
+        if action == "decide":
+            a = await runtime.decide_approval(approval_id, doc.get("decision", ""), by=request.state.actor,
+                                              comment=doc.get("comment"), identities=who_is(request))
+        elif action == "delegate":
+            a = await runtime.delegate_approval(approval_id, doc.get("to") or [], by=request.state.actor,
+                                                identities=who_is(request))
+        else:
+            raise NotFound(action)
+        return JSONResponse({"approval": a})
+
+    _PAGE = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+             "<title>{title}</title><body style='font:16px system-ui;max-width:34em;margin:2em auto;padding:0 1em'>{body}")
+
+    def page(title: str, text: str, status: int = 200) -> Response:
+        import html
+        return Response(_PAGE.format(title=html.escape(title), body=text), status_code=status, media_type="text/html",
+                        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                                            "frame-ancestors 'none'", "Referrer-Policy": "no-referrer",
+                                 "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    async def approve_page(request: Request):
+        """Decide an approval from a signed link, with no sign-in: the link itself is the proof."""
+        import html
+        approval_id = request.path_params["id"]
+        q = request.query_params
+        form = await request.form() if request.method == "POST" else q
+        who, sig = form.get("who", ""), form.get("sig", "")
+        if not runtime.link_valid(approval_id, who, sig):
+            return page("Not valid", "<h1>This link is not valid</h1><p>It may be incomplete or made up.</p>", 403)
+        try:
+            a = await runtime.get_approval(approval_id)
+        except NotFound:
+            return page("Gone", "<h1>This approval no longer exists</h1>", 404)
+        if request.method == "POST":
+            decision = form.get("decision", "")
+            try:
+                with acting_as(f"link:{who}", None):
+                    done = await runtime.decide_approval(approval_id, decision, by=who, comment=(form.get("comment") or None) or None,
+                                                         identities=[who])
+            except NotAllowed:
+                return page("Not allowed", f"<h1>{html.escape(who)} may not decide this</h1>", 403)
+            except Conflict as exc:
+                return page("Already decided", f"<h1>{html.escape(str(exc))}</h1>", 409)
+            return page("Done", f"<h1>Recorded: {html.escape(done['status'])}</h1><p>{html.escape(done['title'])}</p>")
+        if a["status"] != "open":
+            return page("Closed", f"<h1>This approval is {html.escape(a['status'])}</h1><p>{html.escape(a['title'])}</p>")
+        detail = f"<pre style='white-space:pre-wrap'>{html.escape(json.dumps(a['detail'], indent=2, default=str))}</pre>" if a["detail"] is not None else ""
+        want = q.get("d", "")
+        buttons = "".join(f"<button name=decision value={d} {'autofocus' if d == want else ''} style='font-size:1em;padding:.5em 1.2em;margin-right:.6em'>{label}</button>"
+                          for d, label in (("approved", "Approve"), ("rejected", "Reject")))
+        return page("Decide", f"<h1>{html.escape(a['title'])}</h1>{detail}<p>You are {html.escape(who)}.</p>"
+                              f"<form method=post><input type=hidden name=who value='{html.escape(who, quote=True)}'>"
+                              f"<input type=hidden name=sig value='{html.escape(sig, quote=True)}'>"
+                              f"<p><input name=comment placeholder='A comment (optional)' style='width:100%;font-size:1em'></p>{buttons}</form>")
+
+    async def slack_interaction(request: Request):
+        """Approve and Reject buttons in Slack. Slack signs each call; the Slack user's id is who decides."""
+        secret = runtime.slack_signing_secret
+        raw = await request.body()
+        stamp = request.headers.get("x-slack-request-timestamp", "0")
+        if not secret:
+            return JSONResponse({"error": "Slack interactivity is not set up (VSRT_SLACK_SIGNING_SECRET)"}, status_code=404)
+        want = "v0=" + hmac.new(secret.encode(), b"v0:" + stamp.encode() + b":" + raw, hashlib.sha256).hexdigest()
+        if not stamp.isdigit() or abs(time.time() - int(stamp)) > 300 or not hmac.compare_digest(
+                want, request.headers.get("x-slack-signature", "")):
+            return JSONResponse({"error": "bad signature"}, status_code=401)
+        from urllib.parse import parse_qs
+        payload = json.loads(parse_qs(raw.decode()).get("payload", ["{}"])[0])
+        user, text = payload.get("user") or {}, "Nothing to do."
+        for act in payload.get("actions") or []:
+            if act.get("action_id") in ("vsrt_approved", "vsrt_rejected"):
+                decision = act["action_id"].split("_", 1)[1]
+                who = [f"slack:{user.get('id')}", f"slack:{user.get('username') or user.get('name')}"]
+                try:
+                    with acting_as(who[0], None):
+                        done = await runtime.decide_approval(act["value"], decision, by=who[0], identities=who)
+                    text = f"{done['title']}: {done['status']} by <@{user.get('id')}>"
+                except NotAllowed:
+                    text = f"<@{user.get('id')}> may not decide this."
+                except (Conflict, NotFound) as exc:
+                    text = str(exc)
+        if payload.get("response_url"):
+            import urllib.request
+
+            def reply():
+                try:
+                    urllib.request.urlopen(urllib.request.Request(
+                        payload["response_url"], data=json.dumps({"replace_original": False, "text": text}).encode(),
+                        headers={"Content-Type": "application/json"}), timeout=5).read()
+                except Exception:
+                    pass
+            import asyncio
+            asyncio.get_running_loop().run_in_executor(None, reply)
+        return Response("", status_code=200)
+
+    async def list_sessions(request: Request):
+        return JSONResponse({"sessions": await runtime.sessions(namespace=spaces(request),
+                                                                limit=min(int(request.query_params.get("limit", 100)), 500))})
+
+    async def session(request: Request):
+        sid = request.path_params["id"]
+        ns = space(request)
+        if request.method == "DELETE":
+            return JSONResponse({"erased": await runtime.erase_session(sid, namespace=ns)})
+        limit = request.query_params.get("limit")
+        return JSONResponse({"session": await runtime.session_history(sid, namespace=ns, limit=int(limit) if limit else None)})
+
+    async def budgets(request: Request):
+        everywhere(request)
+        return JSONResponse({"budgets": await runtime.budgets()})
+
+    async def budget(request: Request):
+        everywhere(request)
+        scope = request.path_params["scope"]
+        if request.method == "DELETE":
+            return JSONResponse({"removed": await runtime.remove_budget(scope)})
+        doc = await body(request) or {}
+        await runtime.set_budget(scope, tokens=doc.get("tokens"), cost=doc.get("cost"), period=doc.get("period", "day"))
+        return JSONResponse({"budgets": [b for b in await runtime.budgets() if b["scope"] == scope]})
+
+    async def usage(request: Request):
+        q = request.query_params
+        since = number(request, "since")
+        rows = await runtime.usage(q.get("scope"), since=since, namespace=spaces(request))
+        return JSONResponse({"usage": rows})
 
     # ------------------------------------------------------------- the rest
 
@@ -627,6 +846,22 @@ def create_app(runtime: Runtime, *, token: str | None = None, access: Access | N
         Route("/v1/invocations/{id}", g(get_invocation)),
         Route("/v1/invocations/{id}/journal", g(get_journal)),
         Route("/v1/invocations/{id}/stream", g(stream)),
+        Route("/v1/invocations/{id}/tags", op(change_tags), methods=["PUT", "POST"]),
+        Route("/v1/invocations/{id}/budget", op(invocation_budget), methods=["PUT", "POST"]),
+        Route("/v1/tags", g(tag_names)),
+        Route("/v1/tags/{name}", g(tag_names)),
+        Route("/mcp", op(mcp_endpoint), methods=["POST", "GET", "DELETE"]),
+        Route("/v1/approvals", g(list_approvals)),
+        Route("/v1/approvals/{id}", g(get_approval)),
+        Route("/v1/approvals/{id}/{action}", op(approval_action), methods=["POST"]),
+        Route("/approve/{id}", approve_page, methods=["GET", "POST"]),
+        Route("/v1/integrations/slack", slack_interaction, methods=["POST"]),
+        Route("/v1/sessions", g(list_sessions)),
+        Route("/v1/sessions/{id}", g(session), methods=["GET"]),
+        Route("/v1/sessions/{id}", adm(session), methods=["DELETE"]),
+        Route("/v1/budgets", g(budgets)),
+        Route("/v1/budgets/{scope:path}", adm(budget), methods=["PUT", "DELETE"]),
+        Route("/v1/usage", g(usage)),
         Route("/v1/invocations/{id}/signals/{name}", op(signal), methods=["POST"]),
         Route("/v1/invocations/{id}/steps/{entry:int}", op(step), methods=["POST"]),
         Route("/v1/invocations/{id}/{action}", op(control), methods=["POST"]),

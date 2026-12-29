@@ -158,8 +158,9 @@
 
   // ---------------------------------------------------------------- shell
 
-  var NAV = [['', 'Overview'], ['attention', 'Needs attention'], ['invocations', 'Invocations'], ['start', 'Start one'],
-    ['schedules', 'Schedules'], ['state', 'State'], ['limits', 'Limits'], ['audit', 'Audit trail']];
+  var NAV = [['', 'Overview'], ['attention', 'Needs attention'], ['approvals', 'Approvals'], ['invocations', 'Invocations'],
+    ['start', 'Start one'], ['schedules', 'Schedules'], ['state', 'State'], ['limits', 'Limits'], ['budgets', 'Budgets'],
+    ['audit', 'Audit trail']];
 
   function nsPicker() {
     var all = (me.namespaces || []).slice();
@@ -183,7 +184,7 @@
         h('div', { class: 'brand' }, 'VS Agent Runtime', h('small', { text: 'console' })),
         nsPicker(),
         NAV.filter(function (n) {
-          return (n[0] !== 'audit' || can('admin')) && (n[0] !== 'start' || can('operator'));
+          return (n[0] !== 'audit' || can('admin')) && (n[0] !== 'start' || can('operator')) && (n[0] !== 'budgets' || me.all_namespaces);
         }).map(function (n) {
           return h('a', { class: 'nav' + (n[0] === active ? ' on' : ''), href: '#/' + n[0], text: n[1],
             'aria-current': n[0] === active ? 'page' : null });
@@ -347,27 +348,30 @@
       return h('option', { value: n, text: n, selected: params.handler === n });
     })));
     var key = h('input', { type: 'text', value: params.key || '', placeholder: 'exact key' });
+    var search = h('input', { type: 'search', value: params.q || '', placeholder: 'id, key, handler or tag value' });
     var open = h('input', { type: 'text', placeholder: 'invocation id', class: 'mono' });
     var say = messages();
     var filter = { status: params.status, service: params.service, handler: params.handler, key: params.key };
+    var tagFilter = params.tag ? h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Tagged ' }), h('span', { class: 'chip', text: params.tag }),
+      h('a', { href: '#/invocations' + query({ status: params.status, service: params.service, q: params.q }), text: 'clear' })) : null;
     var bulk = params.status && can('operator') && BULK[params.status] ? h('div', { class: 'panel row' },
       h('span', { class: 'muted', text: 'Every invocation that matches, not only this page:' }),
       BULK[params.status].map(function (b) { return bulkButton(b[0], b[1], filter, say, function () { load(); }); })) : null;
     var list = h('div', {});
     var pager = h('div', { class: 'row', style: 'margin-top:12px' });
     function go(off) {
-      location.hash = '#/invocations' + query({ status: status.value, service: service.value, handler: handler.value, key: key.value.trim(), offset: off || '' });
+      location.hash = '#/invocations' + query({ status: status.value, service: service.value, handler: handler.value, key: key.value.trim(), q: search.value.trim(), tag: params.tag, offset: off || '' });
     }
     add(main, [
       h('div', { class: 'head' }, h('h1', { text: 'Invocations' })),
       h('form', { class: 'panel form', onsubmit: function (e) { e.preventDefault(); go(0); } },
-        field('Status', status), field('Service', service), field('Handler', handler), field('Key', key),
+        field('Status', status), field('Service', service), field('Handler', handler), field('Key', key), field('Search', search),
         h('div', {}, h('button', { class: 'primary', type: 'submit', text: 'Show' }))),
       h('form', { class: 'panel row', onsubmit: function (e) {
         e.preventDefault();
         if (open.value.trim()) location.hash = '#/invocations/' + seg(open.value.trim());
       } }, h('div', { class: 'grow' }, field('Open by id', open)), h('button', { type: 'submit', text: 'Open' })),
-      say, bulk,
+      say, bulk, tagFilter,
       h('div', { class: 'panel' }, list, pager)
     ]);
     open.style.width = '100%';
@@ -377,11 +381,16 @@
     var many = !ns && (me.namespaces || []).length > 1;
     function load() {
       return api('GET', 'v1/invocations' + query({ status: params.status, service: params.service, handler: params.handler,
-        key: params.key, limit: PAGE, offset: offset })).then(function (r) {
-        clear(list).appendChild(table(['Invocation', 'Handler'].concat(many ? ['Namespace'] : [], ['Status', 'Tries', 'Started', 'Last change']),
+        key: params.key, q: params.q, tag: params.tag, limit: PAGE, offset: offset })).then(function (r) {
+        clear(list).appendChild(table(['Invocation', 'Handler', 'Tags'].concat(many ? ['Namespace'] : [], ['Status', 'Tries', 'Started', 'Last change']),
           r.invocations.map(function (i) {
             return h('tr', { class: 'click', onclick: function () { location.hash = '#/invocations/' + seg(i.id); } },
-              h('td', {}, invLink(i.id)), h('td', {}, target(i)), many ? h('td', { text: i.namespace || 'default' }) : null, h('td', {}, chip(i.status)),
+              h('td', {}, invLink(i.id)), h('td', {}, target(i)),
+              h('td', {}, Object.keys(i.tags || {}).map(function (k) {
+                return h('a', { class: 'chip', href: '#/invocations' + query({ tag: k + ':' + i.tags[k] }), title: 'Show all with this tag',
+                  text: k + ':' + i.tags[k], onclick: function (e) { e.stopPropagation(); } });
+              })),
+              many ? h('td', { text: i.namespace || 'default' }) : null, h('td', {}, chip(i.status)),
               h('td', { text: i.attempt ? i.attempt + 1 : 1 }), h('td', {}, when(i.created_at)), h('td', {}, when(i.updated_at)));
           }), 'No invocations match.'));
         clear(pager);
@@ -639,6 +648,13 @@
           !ended && waits.length ? [h('dt', { text: 'Waiting for' }), h('dd', {}, waits.map(function (e) { return h('div', {}, waitingFor(id, e)); }))] : null,
           inv.cancel_requested && !ended ? [h('dt', { text: 'Cancel' }), h('dd', { text: 'asked for; the handler is undoing its work or has not reached a step yet' })] : null,
           inv.namespace && inv.namespace !== 'default' ? [h('dt', { text: 'Namespace' }), h('dd', { text: inv.namespace })] : null,
+          inv.tags && Object.keys(inv.tags).length ? [h('dt', { text: 'Tags' }), h('dd', {}, Object.keys(inv.tags).map(function (k) {
+            return h('a', { class: 'chip', href: '#/invocations' + query({ tag: k + ':' + inv.tags[k] }), text: k + ':' + inv.tags[k] });
+          }))] : null,
+          inv.generation ? [h('dt', { text: 'Restarts as new' }), h('dd', { text: inv.generation + (inv.generation === 1 ? ' time' : ' times') + ' (its journal starts again each time)' })] : null,
+          inv.tokens_in || inv.tokens_out ? [h('dt', { text: 'Model use' }), h('dd', { text: (inv.tokens_in + inv.tokens_out).toLocaleString() + ' tokens'
+            + (inv.cost ? ', cost ' + inv.cost.toFixed(4) : '') + (inv.budget ? '; budget ' + JSON.stringify(inv.budget) : '') })] : null,
+          !(inv.tokens_in || inv.tokens_out) && inv.budget ? [h('dt', { text: 'Budget' }), h('dd', { text: JSON.stringify(inv.budget) })] : null,
           h('dt', { text: 'Started' }), h('dd', {}, when(inv.created_at)),
           h('dt', { text: 'Last change' }), h('dd', {}, when(inv.updated_at)),
           ended ? [h('dt', { text: 'Ended' }), h('dd', {}, when(inv.completed_at))] : null,
@@ -822,6 +838,108 @@
     every(load);
   }
 
+  // ------------------------------------------------------------ approvals
+
+  function approvalCard(a, say, reload) {
+    var op = can('operator') && a.status === 'open';
+    var comment = h('input', { type: 'text', style: 'width:100%', placeholder: 'A comment (optional)', 'aria-label': 'Comment' });
+    var to = h('input', { type: 'text', style: 'width:100%', placeholder: 'Hand to (names or groups, comma separated)', 'aria-label': 'Hand to' });
+    function decide(d) {
+      api('POST', 'v1/approvals/' + seg(a.id) + '/decide', { decision: d, comment: comment.value.trim() || null })
+        .then(function () { say.say('ok', (d === 'approved' ? 'Approved: ' : 'Rejected: ') + a.title); reload(); })
+        .catch(function (e) { say.say('bad', e.message); });
+    }
+    function hand() {
+      var names = to.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+      if (!names.length) return say.say('bad', 'Name who it goes to');
+      api('POST', 'v1/approvals/' + seg(a.id) + '/delegate', { to: names })
+        .then(function () { say.say('ok', 'Handed to ' + names.join(', ')); reload(); })
+        .catch(function (e) { say.say('bad', e.message); });
+    }
+    return h('div', { class: 'panel', id: 'ap-' + a.id },
+      h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'text-transform:none;font-size:1.1em;letter-spacing:0', text: a.title }),
+        h('span', { class: 'chip ' + (a.status === 'open' ? 'paused' : a.status === 'approved' ? 'completed' : 'cancelled'), text: a.status })),
+      h('div', { class: 'muted' }, 'For ' + (a.assignees.length ? a.assignees.join(', ') : 'anyone') + ' · asked ', when(a.created_at), ' · ',
+        invLink(a.invocation_id),
+        a.due_at && a.status === 'open' ? [' · expires ', when(a.due_at)] : null,
+        a.level ? ' · escalated ' + a.level + (a.level === 1 ? ' time' : ' times') : null),
+      a.detail !== null && a.detail !== undefined ? json(a.detail) : null,
+      a.status !== 'open' ? h('p', { class: 'muted', text: 'Decided by ' + (a.decided_by || 'no one') + (a.comment ? ': ' + a.comment : '') }) : null,
+      op ? h('div', { class: 'row', style: 'margin-top:10px' }, h('div', { class: 'grow' }, comment),
+        h('button', { class: 'primary', type: 'button', text: 'Approve', onclick: function () { decide('approved'); } }),
+        h('button', { class: 'danger', type: 'button', text: 'Reject', onclick: function () { decide('rejected'); } })) : null,
+      op ? h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, to),
+        h('button', { type: 'button', text: 'Hand over', onclick: hand })) : null);
+  }
+
+  function approvalsView(main, params, one) {
+    var say = messages(), list = h('div', {});
+    var mine = params.mine !== '0', all = params.status === 'all';
+    function setHash(o) { location.hash = '#/approvals' + query(o); }
+    function load() {
+      if (one) return api('GET', 'v1/approvals/' + seg(one)).then(function (r) {
+        clear(list).appendChild(approvalCard(r.approval, say, load));
+      }).catch(function (e) { clear(list).appendChild(note('bad', e.message)); });
+      return api('GET', 'v1/approvals' + query({ status: all ? '' : 'open', mine: mine ? '1' : '', limit: 100 })).then(function (r) {
+        clear(list);
+        if (!r.approvals.length) list.appendChild(h('p', { class: 'muted', text: mine ? 'Nothing is waiting for you.' : 'Nothing is waiting for a decision.' }));
+        r.approvals.forEach(function (a) { list.appendChild(approvalCard(a, say, load)); });
+      });
+    }
+    add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Approvals' }),
+      h('div', { class: 'muted', text: 'Work that stopped to ask a person. A decision continues the run at once.' })),
+      one ? h('a', { href: '#/approvals', text: 'All approvals' }) : h('div', { class: 'row' },
+        h('label', {}, h('input', { type: 'checkbox', checked: mine, onchange: function (e) { setHash({ mine: e.target.checked ? '' : '0', status: params.status }); } }), ' Only mine'),
+        h('label', {}, h('input', { type: 'checkbox', checked: all, onchange: function (e) { setHash({ mine: params.mine, status: e.target.checked ? 'all' : '' }); } }), ' Include decided'))),
+      say, list]);
+    every(load);
+  }
+
+  // -------------------------------------------------------------- budgets
+
+  function budgetsView(main) {
+    var say = messages(), list = h('div', {}), usageBox = h('div', {});
+    var scope = h('input', { type: 'text', placeholder: 'namespace:acme or tenant:*' });
+    var tokens = h('input', { type: 'number', min: '1', placeholder: 'tokens' });
+    var cost = h('input', { type: 'number', min: '0', step: 'any', placeholder: 'cost' });
+    var period = h('select', {}, ['hour', 'day', 'week', 'month', 'total'].map(function (p) { return h('option', { value: p, text: p, selected: p === 'day' }); }));
+    function load() {
+      return Promise.all([api('GET', 'v1/budgets'), api('GET', 'v1/usage' + query({ since: Date.now() / 1000 - 86400 }))]).then(function (r) {
+        clear(list).appendChild(table(['Scope', 'Per', 'Tokens used', 'Cost used', ''], r[0].budgets.map(function (b) {
+          var used = b.used.tokens_in + b.used.tokens_out;
+          var over = (b.max_tokens && used >= b.max_tokens) || (b.max_cost && b.used.cost >= b.max_cost);
+          return h('tr', {}, h('td', { class: 'mono', text: b.scope }), h('td', { text: b.period }),
+            h('td', { text: used.toLocaleString() + ' of ' + (b.max_tokens ? b.max_tokens.toLocaleString() : 'no limit') + (over ? ' — reached' : '') }),
+            h('td', { text: b.used.cost.toFixed(4) + ' of ' + (b.max_cost !== null && b.max_cost !== undefined ? b.max_cost : 'no limit') }),
+            h('td', {}, can('admin') ? h('button', { type: 'button', text: 'Remove', onclick: function () {
+              api('DELETE', 'v1/budgets/' + seg(b.scope)).then(function () { say.say('ok', 'Budget removed.'); load(); }).catch(function (e) { say.say('bad', e.message); });
+            } }) : null));
+        }), 'No budget is set.'));
+        var by = {};
+        r[1].usage.forEach(function (u) { var x = by[u.scope] || (by[u.scope] = { i: 0, o: 0, c: 0 }); x.i += u.tokens_in; x.o += u.tokens_out; x.c += u.cost; });
+        clear(usageBox).appendChild(table(['Scope', 'Tokens in', 'Tokens out', 'Cost'], Object.keys(by).sort().map(function (k) {
+          return h('tr', {}, h('td', { class: 'mono', text: k }), h('td', { text: by[k].i.toLocaleString() }), h('td', { text: by[k].o.toLocaleString() }), h('td', { text: by[k].c.toFixed(4) }));
+        }), 'No model use recorded in the last day.'));
+      }).catch(function (e) { clear(list).appendChild(note('bad', e.message)); });
+    }
+    add(main, [h('div', { class: 'head' }, h('div', {}, h('h1', { text: 'Budgets' }),
+      h('div', { class: 'muted', text: 'What model calls may spend. A run that reaches a budget pauses at its next step and raises a notice; raise the budget and resume it. ' +
+        'A run can also carry a budget of its own, shown on its page.' }))),
+      say, h('div', { class: 'panel' }, list), h('h2', { text: 'Used in the last day' }), h('div', { class: 'panel' }, usageBox),
+      !can('admin') ? null : h('form', { class: 'panel', onsubmit: function (e) {
+        e.preventDefault();
+        if (!scope.value.trim()) return say.say('bad', 'Name the scope');
+        var body = { period: period.value };
+        if (tokens.value !== '') body.tokens = parseInt(tokens.value, 10);
+        if (cost.value !== '') body.cost = parseFloat(cost.value);
+        api('PUT', 'v1/budgets/' + seg(scope.value.trim()), body).then(function () { say.say('ok', 'Budget saved.'); load(); })
+          .catch(function (err) { say.say('bad', err.message); });
+      } }, h('h2', { text: 'Set a budget' }),
+        h('div', { class: 'form gap' }, field('Scope', scope), field('Tokens', tokens), field('Cost', cost), field('Per', period)),
+        h('button', { class: 'primary', type: 'submit', text: 'Save' }))]);
+    every(load);
+  }
+
   // ---------------------------------------------------------------- audit
 
   function audit(main, params) {
@@ -862,6 +980,8 @@
     else if (section === 'start') startOne(main);
     else if (section === 'state') state(main, params);
     else if (section === 'limits') limitsView(main);
+    else if (section === 'approvals') approvalsView(main, params, path[1]);
+    else if (section === 'budgets') budgetsView(main);
     else if (section === 'audit' && can('admin')) audit(main, params);
     else overview(main);
     window.scrollTo(0, 0);

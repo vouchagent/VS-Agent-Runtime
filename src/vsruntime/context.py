@@ -25,7 +25,7 @@ from functools import partial
 from typing import Any, Awaitable, Callable
 
 from .errors import (Cancelled, InvocationFailed, LeaseLost, NonDeterminismError, OutcomeUnknown, Rejected,
-                     StepFailed, TerminalError, WaitTimeout, _Pause, _Retry, _Suspend)
+                     StepFailed, TerminalError, WaitTimeout, _Continue, _Pause, _Retry, _Suspend)
 from . import tracing
 from .retry import RetryPolicy
 
@@ -268,6 +268,79 @@ class State:
                 await c._put(idx, kind, name, "done", state_ops=ops)
 
 
+class Session:
+    """A conversation kept under an id. Every call is journaled, so a replay sees the same history."""
+
+    def __init__(self, ctx: "Context", sid: str, retention: float | None = None):
+        if not sid or len(sid) > 200:
+            raise ValueError("a session id is 1 to 200 characters")
+        self._ctx = ctx
+        self.id = sid
+        self.retention = retention
+
+    async def _read(self, limit: int | None) -> dict:
+        c = self._ctx
+        async with c._op():
+            idx, e = c._next("session_read", self.id)
+            if e is None:
+                c._check_pause()
+                e, flags = await c._db(c._store.session_read_entry, c.invocation_id, c._epoch, idx, self.id, limit, c._now())
+                c._entries[idx] = e
+                c._set_flags(flags)
+            return e["value"]
+
+    async def _write(self, ops: list) -> None:
+        c = self._ctx
+        async with c._op():
+            idx, e = c._next("session_write", self.id)
+            if e is None:
+                c._check_pause()
+                if self.retention is not None:
+                    ops = [("retention", self.retention), *ops]
+                await c._put(idx, "session_write", self.id, "done", session={"id": self.id, "ops": ops, "retention": self.retention})
+
+    async def history(self, limit: int | None = None) -> dict:
+        """``{"summary": text or None, "messages": [...], "count": n}``: the summary of what was folded
+        away, and the latest ``limit`` messages (all, if left out)."""
+        d = await self._read(limit)
+        return {"summary": d["summary"], "messages": [m["message"] for m in d["messages"]], "count": d["count"]}
+
+    async def messages(self, limit: int | None = None) -> list:
+        return (await self.history(limit))["messages"]
+
+    async def context(self, limit: int | None = None) -> list:
+        """The history as the start of a model's input: the summary (as a system message), then the messages."""
+        h = await self.history(limit)
+        head = [{"role": "system", "content": "Summary of the earlier conversation:\n" + h["summary"]}] if h["summary"] else []
+        return head + h["messages"]
+
+    async def append(self, *messages: dict) -> None:
+        """Add messages to the end. Each is a JSON object, for instance ``{"role": "user", "content": "..."}``."""
+        if not messages:
+            return
+        await self._write([("append", [_plain(m, "a session message") for m in messages])])
+
+    async def compact(self, summarize: Callable[..., Any], *, max_messages: int = 40, keep: int = 10) -> bool:
+        """When more than ``max_messages`` are kept, fold all but the latest ``keep`` into the summary.
+
+        ``summarize(summary_so_far, old_messages)`` returns the new summary text; it runs as a step, so a
+        model call made in it is made once. Returns True when it folded something."""
+        if keep >= max_messages:
+            raise ValueError("keep must be smaller than max_messages")
+        d = await self._read(None)
+        if d["count"] <= max_messages:
+            return False
+        old = d["messages"][:-keep]
+        upto = old[-1]["seq"]
+        summary = await self._ctx.step(f"session-summary:{self.id}:{upto}", summarize, d["summary"],
+                                       [m["message"] for m in old])
+        await self._write([("compact", upto, str(summary))])
+        return True
+
+    async def clear(self) -> None:
+        await self._write([("clear",)])
+
+
 class Context:
     def __init__(self, worker, row: dict, spec, journal: list[dict]):
         self._worker = worker
@@ -291,7 +364,13 @@ class Context:
         self._parent_id: str | None = row.get("parent_id")
         self._entries: dict[int, dict] = {e["idx"]: e for e in journal}
         self._cursor = 0
-        self._callbacks = 0
+        #: How many times this invocation has continued as new (see ``continue_as_new``).
+        self.generation: int = int(row.get("generation") or 0)
+        #: The tags of the invocation, for search. Add more with ``ctx.tag``.
+        self.tags: dict = dict(row.get("tags") or {})
+        self._callbacks = self.generation * 100000       # so an old generation's callback ids are never reused
+        self._budget: str | None = None                  # why the invocation may not spend more, once known
+        self._usage: dict[int, dict] = {}                # tokens and cost to be written with a step's next entry
         self._serial = asyncio.Lock()
         self._inflight: set = set()
         self._released = False       # set once this run has let go of the invocation
@@ -322,8 +401,14 @@ class Context:
     def _set_flags(self, flags: dict) -> None:
         self._cancel = self._cancel or flags["cancel"]
         self._pause = flags["pause"]
+        if flags.get("budget"):
+            self._budget = flags["budget"]
 
     async def _put(self, idx: int, kind: str, name: str, status: str, **kw) -> dict:
+        if kind == "step":
+            used, loose = self._usage.pop(idx, None), self._usage.pop(-1, None)
+            if used or loose:
+                kw["usage"] = {k: (used or {}).get(k, 0) + (loose or {}).get(k, 0) for k in ("in", "out", "cost")}
         entry, flags = await self._db(self._store.put_entry, self.invocation_id, self._epoch, idx, kind, name,
                                       status, self._now(), **kw)
         self._entries[idx] = entry
@@ -381,6 +466,8 @@ class Context:
     def _check_pause(self) -> None:
         if self._pause:
             raise _Pause(self._pause_reason or "paused by an operator")
+        if self._budget and not self._cancel_seen:
+            raise _Pause(self._budget, alert=True)
 
     async def _gate(self, idx: int, kind: str, name: str, data: Any = None) -> None:
         """Before acting: stop here if an operator asked for a pause or a cancel."""
@@ -567,6 +654,11 @@ class Context:
             price_in, price_out = self._rt.prices[model]
             cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000
         tracing.usage(model, input_tokens, output_tokens, cost)
+        step = _STEP.get()
+        mine = self._usage.setdefault(step[2] if step else -1, {"in": 0, "out": 0, "cost": 0.0})
+        mine["in"] += int(input_tokens)
+        mine["out"] += int(output_tokens)
+        mine["cost"] += float(cost or 0.0)
         self._worker.count("tokens_in", int(input_tokens))
         self._worker.count("tokens_out", int(output_tokens))
         if cost is not None:
@@ -664,6 +756,87 @@ class Context:
         """Wait for steps that are still running in other tasks."""
         while self._inflight:
             await asyncio.wait(list(self._inflight))
+
+    # ----------------------------------------------- search, long runs, people
+
+    async def tag(self, name: str | dict, value: Any = None) -> None:
+        """Label this invocation so it can be found: ``await ctx.tag("customer", "acme")`` or ``ctx.tag({...})``.
+        Tags are searchable and are not encrypted: keep secrets out of them. Calls this invocation
+        makes afterwards carry them."""
+        from .store.features import check_tags
+        tags = check_tags(name if isinstance(name, dict) else {name: value})
+        async with self._op():
+            idx, e = self._next("tag", ",".join(sorted(tags)))
+            if e is None:
+                self._check_pause()
+                await self._put(idx, "tag", ",".join(sorted(tags)), "done", tags=tags)
+            self.tags.update(tags)
+
+    @property
+    def history_length(self) -> int:
+        """How many journal entries this run has used so far. A long-lived handler asks whether it is time
+        to ``continue_as_new``."""
+        return self._cursor
+
+    async def continue_as_new(self, input: Any = None) -> None:
+        """End this run and start the invocation again, with a fresh journal and ``input``.
+
+        Use it where a handler loops for months: each pass adds to the journal, and a replay reads all of
+        it. The invocation keeps its id, its key, its state and its promises, so a caller waiting for
+        its result goes on waiting, and signals not yet taken stay for the new run. What the handler
+        needs to carry over goes in ``input`` (or in state). Wait for what the run started before it
+        continues; nothing here stops the old run's children from ending later.
+        """
+        self._check_pause()
+        raise _Continue(_plain(input, "the new input"))
+
+    async def approval(self, title: str, *, assignees: list | tuple | str = (), detail: Any = None,
+                       escalation: list | None = None, timeout: float | None = None,
+                       name: str = "approval") -> dict:
+        """Ask people to decide something, and wait for the answer.
+
+        The request appears in the approvals inbox (``runtime.approvals``, the console, notices to Slack,
+        Teams and email). ``assignees`` are who may decide it (names or groups; nobody in particular
+        means anyone who may act). ``escalation=[{"after": 3600, "to": ["managers"]}]`` adds people when
+        nobody has answered after that many seconds. Returns ``{"approved", "decision", "by",
+        "comment", "at"}``; raises ``WaitTimeout`` when ``timeout`` runs out first.
+        """
+        who = [assignees] if isinstance(assignees, str) else [str(a) for a in assignees]
+        levels = []
+        for lv in escalation or []:
+            to = [lv["to"]] if isinstance(lv["to"], str) else [str(x) for x in lv["to"]]
+            if lv["after"] <= 0 or not to:
+                raise ValueError("an escalation step has a positive 'after' (seconds) and someone in 'to'")
+            levels.append({"after": float(lv["after"]), "to": to})
+        async with self._op():
+            idx, e = self._next("approval", name)
+            if e is None:
+                self._check_pause()
+                a = {"id": f"{self.invocation_id}:{self.generation}:{idx}", "signal": f"__approval:{self.generation}:{idx}",
+                     "title": str(title), "assignees": who, "detail": _plain(detail, "the approval's detail"),
+                     "escalation": levels, "due_at": self._now() + timeout if timeout else None}
+                e = await self._put(idx, "approval", name, "done", data={"id": a["id"], "signal": a["signal"]}, approval=a)
+            info = e["data"]
+        try:
+            return await self.wait_signal(info["signal"], timeout=timeout)
+        except WaitTimeout:
+            await self._db(self._store.expire_approval, info["id"], self._now())
+            raise
+
+    def session(self, session_id: str, *, retention: float | None = None) -> "Session":
+        """A durable conversation: history kept under an id (a user, a case), summarised when it grows.
+        ``retention`` is how many seconds it is kept after its last change."""
+        return Session(self, str(session_id), retention)
+
+    def saga(self) -> "Saga":
+        """Steps with an undo each, run in reverse if the block fails or is cancelled::
+
+            async with ctx.saga() as saga:
+                charge = await saga.step("charge", charge_card, order, undo=refund)
+                await saga.step("reserve", reserve_stock, order, undo=release_stock)
+        """
+        from .saga import Saga
+        return Saga(self)
 
     async def patched(self, name: str) -> bool:
         """Guard a change to a handler so invocations already in flight keep their old path.
@@ -846,7 +1019,8 @@ class Context:
             if e is None:
                 self._check_pause()
                 inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers,
-                                               parent_id=self.invocation_id, limits=limits, namespace=self.namespace)
+                                               parent_id=self.invocation_id, limits=limits, namespace=self.namespace,
+                                               tags=self.tags)
                 await self._put(idx, "call", name, "pending", child=inv)
             return Handle(self, idx, name)
 
@@ -868,7 +1042,7 @@ class Context:
             if e is None:
                 self._check_pause()
                 inv = self._rt._new_invocation(spec, input, key, idempotency_key, delay, headers, parent_id=None,
-                                               limits=limits, namespace=self.namespace)
+                                               limits=limits, namespace=self.namespace, tags=self.tags)
                 e = await self._put(idx, "send", name, "done", child=inv)
             return e["value"]["id"]
 

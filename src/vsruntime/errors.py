@@ -80,8 +80,17 @@ class LeaseLost(RuntimeFault):
     """Another worker took over this invocation; this run must stop."""
 
 
+class CompensationFailed(TerminalError):
+    """A saga failed, and at least one of its undo steps failed as well.
+    ``data`` holds the original error under ``cause`` and the undo steps that failed under ``failed``."""
+
+
 class NotFound(RuntimeFault):
     pass
+
+
+class NotAllowed(RuntimeFault):
+    """The caller is not one of those who may do this."""
 
 
 class Conflict(RuntimeFault):
@@ -103,6 +112,14 @@ class _Retry(BaseException):
 class _Pause(BaseException):
     """Internal: stop here until a person resumes the invocation."""
 
-    def __init__(self, reason: str = "", stored: bool = False):
+    def __init__(self, reason: str = "", stored: bool = False, alert: bool = False):
         self.reason = reason
         self.stored = stored
+        self.alert = alert
+
+
+class _Continue(BaseException):
+    """Internal: end this run and start the invocation again with a fresh journal and a new input."""
+
+    def __init__(self, input=None):
+        self.input = input

@@ -1,4 +1,5 @@
-"""Starting invocations from events: webhooks, Amazon SQS and Kafka.
+"""Starting invocations from events: webhooks, Amazon SQS, Kafka, Google Pub/Sub, Azure Event Hubs,
+Amazon EventBridge and a database's outbox table.
 
 Each event starts its handler once. The invocation is created with an
 idempotency key made from the event's own identity (a webhook's event id, an
@@ -159,3 +160,165 @@ async def consume_kafka(runtime, consumer, target, *, key: Callable[[Any], Any] 
             log.error("record %s[%s]@%s was refused and is passed over: %s", msg.topic(), msg.partition(),
                       msg.offset(), exc)
         await asyncio.to_thread(consumer.commit, message=msg, asynchronous=False)
+
+
+async def consume_pubsub(runtime, subscription: str, target, *, subscriber=None, key: Callable[[dict], Any] | None = None,
+                         namespace: str | None = None, batch: int = 10, wait_seconds: float = 5.0,
+                         stop: asyncio.Event | None = None) -> None:
+    """Start ``target`` for every message on a Google Pub/Sub subscription, until ``stop`` is set.
+
+    ``subscriber`` is a ``google.cloud.pubsub_v1.SubscriberClient`` (made for you if left out) and
+    ``subscription`` its full path. A message is acknowledged only after its invocation is stored; the
+    message id is the idempotency key, so a message delivered again starts nothing. The data is the
+    input, read as JSON when it is JSON; the attributes go in the invocation's headers.
+    """
+    if subscriber is None:
+        from google.cloud import pubsub_v1
+        subscriber = pubsub_v1.SubscriberClient()
+    while stop is None or not stop.is_set():
+        try:
+            got = await asyncio.to_thread(subscriber.pull, request={"subscription": subscription, "max_messages": batch},
+                                          timeout=wait_seconds)
+        except Exception as exc:
+            if "DeadlineExceeded" in type(exc).__name__ or "timeout" in str(exc).lower():
+                continue
+            log.exception("could not read from %s", subscription)
+            await asyncio.sleep(5)
+            continue
+        acks = []
+        for m in got.received_messages:
+            raw = m.message.data
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = text
+            try:
+                await runtime.submit(target, doc, key=None if key is None else str(key(doc)), namespace=namespace,
+                                     idempotency_key=f"pubsub:{m.message.message_id}",
+                                     headers={"source": "pubsub", **{f"attr:{k}": v for k, v in dict(m.message.attributes).items()}})
+                acks.append(m.ack_id)
+            except (ValueError, TypeError) as exc:
+                log.error("message %s was refused and is left to expire: %s", m.message.message_id, exc)
+        if acks:
+            await asyncio.to_thread(subscriber.acknowledge, request={"subscription": subscription, "ack_ids": acks})
+
+
+async def consume_eventhubs(runtime, client, target, *, key: Callable[[Any], Any] | None = None,
+                            namespace: str | None = None, starting_position: str = "-1",
+                            stop: asyncio.Event | None = None) -> None:
+    """Start ``target`` for every event an Azure Event Hubs consumer reads, until ``stop`` is set.
+
+    ``client`` is an ``azure.eventhub.aio.EventHubConsumerClient`` made with a checkpoint store (blob
+    storage), which keeps each partition's place. A checkpoint is written only after the event's
+    invocation is stored; the idempotency key is the hub, partition and sequence number, so an event
+    read again after a crash starts nothing twice.
+    """
+    async def on_event(context, event):
+        if event is None:
+            return
+        text = event.body_as_str() if hasattr(event, "body_as_str") else str(event.body)
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = text
+        try:
+            await runtime.submit(target, doc, key=None if key is None else str(key(event)), namespace=namespace,
+                                 idempotency_key=f"eventhubs:{context.eventhub_name}:{context.partition_id}:{event.sequence_number}",
+                                 headers={"source": f"eventhubs:{context.eventhub_name}"})
+        except (ValueError, TypeError) as exc:
+            log.error("event %s[%s]@%s was refused and is passed over: %s", context.eventhub_name,
+                      context.partition_id, event.sequence_number, exc)
+        await context.update_checkpoint(event)
+
+    receiving = asyncio.ensure_future(client.receive(on_event=on_event, starting_position=starting_position))
+    try:
+        while not receiving.done() and (stop is None or not stop.is_set()):
+            await asyncio.sleep(0.2)
+    finally:
+        receiving.cancel()
+        try:
+            await receiving
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+def eventbridge(runtime, name: str, target, *, api_key: str, header: str = "x-api-key", key_field: str | None = None,
+                namespace: str | None = None) -> Webhook:
+    """Receive Amazon EventBridge events at ``POST /v1/events/<name>``. Make an EventBridge *API destination*
+    that posts to that address with a connection whose API key is ``api_key`` (header ``header``). The
+    whole event is the input, and its ``id`` is the idempotency key, so a delivery EventBridge retries
+    starts nothing twice."""
+    if not api_key:
+        raise ValueError("an EventBridge source needs an api_key")
+
+    def verify(headers: dict, body: bytes) -> bool:
+        return hmac.compare_digest(headers.get(header.lower(), ""), api_key)
+
+    return webhook(runtime, name, target, verify=verify, id_field="id", key_field=key_field, namespace=namespace)
+
+
+async def consume_outbox(runtime, connect: Callable[[], Any], target, *, table: str = "outbox", id_column: str = "id",
+                         payload_column: str = "payload", done_column: str = "processed_at",
+                         key_column: str | None = None, batch: int = 50, poll_seconds: float = 1.0,
+                         placeholder: str = "?", stop: asyncio.Event | None = None) -> None:
+    """Start ``target`` for each row an application writes to an *outbox table*, in the same transaction as its
+    own change. This is the dependable way to turn changes in a database into events: nothing is lost
+    if the application crashes after committing, and the row's id is the idempotency key, so a row read
+    twice (the runtime died before marking it) starts nothing twice.
+
+    ``connect`` returns a DB-API connection (``sqlite3``, ``psycopg``...). Rows whose ``done_column`` is null are
+    taken in id order; the payload column is the input (JSON text is read as JSON). Once the invocation
+    is stored the row's ``done_column`` is set to the time. Table and column names come from your code,
+    never from data: they are checked to be plain names. For change data capture from a database's own
+    log, use Debezium into Kafka and ``consume_kafka``.
+    """
+    import re
+    import time
+    names = [table, id_column, payload_column, done_column] + ([key_column] if key_column else [])
+    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names):
+        raise ValueError("table and column names are plain names")
+    cols = f"{id_column}, {payload_column}" + (f", {key_column}" if key_column else "")
+
+    def fetch():
+        conn = connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"SELECT {cols} FROM {table} WHERE {done_column} IS NULL ORDER BY {id_column} LIMIT {int(batch)}")
+            return cur.fetchall()
+        finally:
+            conn.close()
+
+    def mark(row_id):
+        conn = connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"UPDATE {table} SET {done_column}={placeholder} WHERE {id_column}={placeholder}", (time.time(), row_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    while stop is None or not stop.is_set():
+        try:
+            rows = await asyncio.to_thread(fetch)
+        except Exception:
+            log.exception("could not read the outbox table %s", table)
+            await asyncio.sleep(5)
+            continue
+        for row in rows:
+            raw = row[1]
+            try:
+                doc = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+            except ValueError:
+                doc = raw
+            try:
+                await runtime.submit(target, doc, key=str(row[2]) if key_column else None, idempotency_key=f"outbox:{table}:{row[0]}",
+                                     headers={"source": f"outbox:{table}"})
+            except (ValueError, TypeError) as exc:
+                log.error("outbox row %s was refused and is passed over: %s", row[0], exc)
+            await asyncio.to_thread(mark, row[0])
+        if not rows:
+            try:
+                await asyncio.wait_for((stop or asyncio.Event()).wait(), poll_seconds)
+            except asyncio.TimeoutError:
+                pass

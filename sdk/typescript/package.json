@@ -1,6 +1,6 @@
 {
   "name": "vs-agent-runtime",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "TypeScript SDK for VS Agent Runtime: a client for the HTTP API and a worker that runs durable handlers written in TypeScript.",
   "license": "Apache-2.0",
   "type": "module",

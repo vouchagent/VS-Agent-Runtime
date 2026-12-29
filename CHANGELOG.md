@@ -3,6 +3,34 @@
 Notable changes to VS Agent Runtime. Versions follow [semantic versioning](https://semver.org/);
 until 1.0 a minor version may change the API.
 
+## 0.4.0 - not yet released
+
+Migration 4 adds columns and tables, and runs when a 0.4 server or worker first
+opens the database. Move every Python process to 0.4 together: running 0.3 workers
+against the migrated database was not tested. TypeScript workers do not use the
+new features.
+
+- **Sagas.** `ctx.saga()`: a step with an undo, undos run in reverse as durable steps on
+  failure or cancellation; `CompensationFailed` when an undo fails for good.
+- **Continue as new.** `ctx.continue_as_new(input)` starts a fresh journal under the same
+  invocation, keeping state, promises and unread signals; `ctx.generation`, `ctx.history_length`.
+- **Human approval.** `ctx.approval(...)`, an inbox (API, console, command line), assignees and
+  groups, delegation, escalation, expiry, notices to Slack (with buttons), Teams and email
+  (signed links), audit entries.
+- **Sessions.** `ctx.session(id)`: durable conversation history, summarising, retention,
+  erasure; `run_agent(session=)`.
+- **Search.** Tags on invocations (`submit(tags=)`, `ctx.tag`), `list(tags=, q=)`, API, console and
+  command line. Tags are stored in plain text.
+- **Budgets.** Token and cost budgets per namespace, scope or invocation; a run pauses when
+  one is reached. Usage by hour. **Budgets** page in the console.
+- **MCP.** `runtime.expose_mcp` serves handlers as tools at `/mcp`; `MCPClient` calls MCP servers
+  over HTTP or standard input and output as durable steps or agent tools.
+- **Event sinks and sources.** Sinks: signed webhook, SQS, SNS, EventBridge, Kafka, Pub/Sub,
+  Event Hubs, publishing CloudEvents when an invocation ends. Sources: Pub/Sub, Event Hubs,
+  EventBridge and an outbox table.
+- **Changed:** `alert_to` addresses are now one kind of destination among several; the
+  `/v1/alerts` listing and `Runtime.alerts()` are unchanged.
+
 ## 0.3.0 - 2026-12-28
 
 No change to the tables. Roll the server before TypeScript workers on 0.3:

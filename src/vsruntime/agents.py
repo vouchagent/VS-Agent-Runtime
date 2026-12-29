@@ -64,7 +64,7 @@ def approval_signal(call_id: str) -> str:
 async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: list[dict],
                     max_turns: int = 10, approval_timeout: float | None = None,
                     model_retry: RetryPolicy | None = None, parallel_tools: bool = True,
-                    stream: bool = False) -> dict:
+                    stream: bool = False, session=None, session_messages: int | None = None) -> dict:
     """Run the loop inside a handler until the model stops asking for tools.
 
     ``model`` is one of ``vsruntime.models`` (Claude, OpenAI, Bedrock, Gemini)
@@ -83,8 +83,26 @@ async def run_agent(ctx: Context, *, model: Model, tools: list[Tool], messages: 
     writes them; with the other adapters each turn's text arrives whole.
 
     Each model call's token counts are recorded (``ctx.record_usage``) for
-    tracing and metrics.
+    tracing, metrics and budgets.
+
+    ``session`` (``ctx.session("user:42")``) gives the agent a memory: the
+    session's summary and its latest ``session_messages`` messages (all, if
+    left out) go in after the system messages, and when the run ends what
+    it added (the new question, the replies and the tool results) is appended
+    to the session. Fold old messages into the summary with ``session.compact``.
     """
+    if session is None:
+        return await _loop(ctx, model, tools, messages, max_turns, approval_timeout, model_retry, parallel_tools, stream)
+    remembered = await session.context(session_messages)
+    head = [m for m in messages if m["role"] == "system"]
+    fresh = [m for m in messages if m["role"] != "system"]
+    out = await _loop(ctx, model, tools, head + remembered + fresh, max_turns, approval_timeout, model_retry,
+                      parallel_tools, stream)
+    await session.append(*out["messages"][len(head) + len(remembered):])
+    return out
+
+
+async def _loop(ctx, model, tools, messages, max_turns, approval_timeout, model_retry, parallel_tools, stream) -> dict:
     takes_text = "on_text" in inspect.signature(model).parameters
 
     async def ask(messages: list, specs: list) -> dict:

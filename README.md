@@ -91,10 +91,16 @@ There is also a [container image and a Helm chart](docs/deploy.md).
 | **Parallel steps** | Steps started together with `asyncio.gather` run at the same time and are journaled in a fixed order. |
 | **Versions** | A handler can be registered in several versions. An invocation finishes on the version it started on; `ctx.patched` guards a small change inside one handler. |
 | **Schedules** | Start a handler on a cron line or a fixed gap. Each due time starts it once, however many workers run. |
-| **Event sources** | Signed webhooks, SQS and Kafka turn outside events into invocations, each event starting one invocation. |
+| **Event sources** | Signed webhooks, SQS, Kafka, Pub/Sub, Event Hubs, EventBridge and a database outbox table turn outside events into invocations, each event starting one invocation. |
 | **Streaming** | `ctx.emit` sends partial output (a model's words, progress) to whoever is watching, over Python or server-sent events. |
 | **Operations** | A worker you can run many of, a command line, an HTTP API, a web console, the full journal of every invocation, pause, resume, cancel with clean-up, kill, restart, and the same actions on everything that matches a filter. |
 | **For an organisation** | Namespaces that keep teams apart, tokens with roles tied to namespaces, encryption of what is stored with your own keys, an audit trail of every change from any route, retention rules and erasure by key, OpenTelemetry traces with token and cost counts, alerts to a webhook or Slack, Prometheus metrics, a container image and Helm chart. |
+| **Sagas and long-lived workflows** | `ctx.saga()` registers an undo for each step and runs them in reverse on failure or cancellation. `ctx.continue_as_new()` starts a fresh journal with the state carried over, for handlers that run for months. |
+| **Human approval** | `ctx.approval()` puts a request in an inbox with who may decide, escalation when nobody answers, delegation and a time limit. Answered from the console, the API, Slack buttons, Teams or a signed link in an email. |
+| **Memory and sessions** | `ctx.session(id)` is a durable conversation kept per user or case, summarised when it grows, with a retention time and erasure. `run_agent(session=)` uses it. |
+| **Search and budgets** | Tag invocations with your own fields (customer, case number) and search by them in the API, console and command line. Limit the tokens or cost a namespace, scope or single invocation may use; the run pauses when it is reached. |
+| **MCP** | Expose handlers as MCP tools, and call MCP servers (HTTP or standard input and output) as durable steps or as an agent's tools. |
+| **Event sinks** | Publish an event when an invocation ends: signed webhook, SQS, SNS, EventBridge, Kafka, Pub/Sub, Event Hubs. |
 | **Agents** | A durable model-and-tools loop with human approval and streamed output, adapters for Claude, OpenAI, Amazon Bedrock and Gemini, a decorator that makes any framework's tools and model calls durable, and worked recipes for LangGraph, OpenAI Agents SDK, Microsoft Agent Framework and Claude Agent SDK. |
 | **Other languages** | A TypeScript SDK whose worker runs durable handlers written in TypeScript. Python and TypeScript handlers call each other by name. |
 
@@ -267,6 +273,182 @@ What the runtime does in each case:
 
 Changes after the point every in-flight invocation has reached, and changes
 inside a step's function, need neither.
+
+## Sagas, approvals, sessions and the rest
+
+### Sagas
+
+```python
+async with ctx.saga() as saga:
+    charge = await saga.step("charge", charge_card, order, undo=refund)     # refund(charge) if anything later fails
+    stock = await saga.step("reserve", reserve_stock, order, undo=release_stock)
+    saga.add_undo("tell the customer", apologise, order["email"])           # an undo with no step of its own
+    await ship(order)                                                      # if this raises, the undos run
+```
+
+`undo=fn` is called as `fn(result)`, where `result` is what the step returned. If the
+block ends with an error, or the invocation is cancelled, the undos run in reverse
+order, each as a durable step named `undo:<name>` (so one that fails is tried again,
+and none runs twice). The original error then comes out. If an undo fails for good,
+`CompensationFailed` (code `compensation_failed`) is raised, listing which failed and
+the original cause, and the rest are still run. Any ordinary error in the block undoes its steps,
+even if the handler is then tried again; waiting, a pause and a retry of a single step undo nothing.
+Undo functions are registered again on each replay, so a handler that parks and runs again undoes
+what its journal says it did.
+
+### Long-lived workflows
+
+```python
+@svc.handler()
+async def watch(ctx, state):
+    await handle_event(ctx, state)
+    if ctx.history_length > 500:               # journal entries used by this run
+        await ctx.continue_as_new(state)       # a fresh journal, the same invocation
+```
+
+`continue_as_new(input)` ends the run and starts the invocation again with a fresh journal and
+`input`. It keeps the id, key, keyed state, promises and signals not yet taken, so a caller waiting
+for the result carries on waiting and `result()` follows it to the end. `ctx.generation` counts the
+restarts. Wait for work the run started before calling it: what it started and did not wait for
+is not carried over. Open approvals of the run are closed.
+
+### Human approval
+
+```python
+decision = await ctx.approval(
+    "Refund 4200 to Acme", assignees=["finance", "alice"], detail={"amount": 4200},
+    escalation=[{"after": 3600, "to": ["managers"]}], timeout=86400)
+if decision["approved"]: ...        # also "by", "comment", "decision", "at"
+```
+
+The run waits (durably) and the request appears in the inbox: `rt.approvals(identities=[...])`,
+the console's **Approvals** page (also at `#/approvals/<id>` for a link), `GET /v1/approvals` and
+`vsrt approvals`. Assignees are names or groups; a token lists its groups
+(`"groups": ["finance"]` in the tokens file). Only an assignee may decide, an administrator may
+decide any, and nobody assigned means anyone with the operator role. `rt.approve`/`reject`, `POST /v1/approvals/{id}/decide`,
+`vsrt approve` decide; `rt.delegate_approval` hands one to someone else. When nobody answers
+within `after` seconds (counted from the request, then from each earlier escalation) the request moves
+up: the people in `to` are added and told. A delegation replaces the assignees. At `timeout`
+the handler gets `WaitTimeout` and the request is closed as expired. Cancelling or ending the run
+closes its requests. Each decision is in the audit trail with who made it.
+
+Tell people where they already are:
+
+```python
+rt.public_url = "https://runs.example.com"
+rt.alert_to("https://hooks.slack.com/...", format="slack", kinds=["approval"])    # Approve and Reject buttons
+rt.alert_to("https://...office.com/webhookb2/...", format="teams", kinds=["approval"])    # a card that opens the request
+rt.notify_email(host="smtp.example.com", sender="runs@example.com",
+                directory={"finance": ["fin1@example.com", "fin2@example.com"]})
+```
+
+- **Slack.** Set the app's interactivity address to `https://<server>/v1/integrations/slack` and
+  `VSRT_SLACK_SIGNING_SECRET` to its signing secret. Each call is checked against Slack's signature and
+  its time; the person who pressed is `slack:<user id>`, so assign `slack:U123`, or delegate to it.
+- **Email.** Needs `VSRT_APPROVAL_SECRET` and `public_url`. Each person gets their own message with
+  signed *Approve* and *Reject* links to `/approve/<id>`. Opening a link only shows the request;
+  the decision is made by pressing a button on that page, so a mail scanner cannot decide for anyone.
+  `email:alice@example.com` assigns a person by address; a group is expanded with `directory=`.
+  Whoever holds a link can decide as that person: send these only to the person.
+- **Teams** has no buttons in a plain webhook, so its card opens the request in the console.
+
+### Sessions
+
+```python
+s = ctx.session(f"user:{user_id}", retention=90 * 86400)          # kept 90 days after the last change
+await s.append({"role": "user", "content": question})
+history = await s.history()                                       # {"summary", "messages", "count"}
+await s.compact(summarize, max_messages=40, keep=10)              # fold the older part into a summary
+out = await run_agent(ctx, model=model, tools=tools, messages=[...], session=s)
+```
+
+A session belongs to a namespace and an id, and outlives any one invocation. Every read and write is
+journaled, so a replay sees what the first run saw. `compact` calls `summarize(old_summary, old_messages)`
+as a step of its own when there are more than `max_messages`. With `session=`, `run_agent` puts the
+summary and the history after your system messages and saves the new turns. Outside a handler:
+`rt.session_history`, `rt.sessions`, `rt.append_to_session`, `rt.erase_session`, `GET /v1/sessions`,
+`DELETE /v1/sessions/{id}`, `vsrt session`. Erasure by key (`rt.erase`) is separate; erase a user's
+sessions with `erase_session`. Messages are encrypted like other stored data when encryption is on.
+
+### Search
+
+```python
+inv = await rt.submit(handler, data, tags={"customer": "acme", "case": "C-100"})
+await ctx.tag("stage", "review")                       # from inside a handler; calls it makes carry the tags
+await rt.list(tags={"customer": "acme"})               # exact value; "*" for any value
+await rt.list(q="C-100")                               # id, key, handler, service or a tag value
+```
+
+Over HTTP: `?tag=customer:acme&tag=case` and `?q=` on `/v1/invocations`, `POST /v1/invoke/...?tag=name:value`,
+`PUT /v1/invocations/{id}/tags`, `GET /v1/tags`. The console has a search box and clickable tags;
+`vsrt ls --tag customer:acme -q C-100`. Up to 20 tags; a name is 1-40 letters, digits, `_`, `.` or `-`;
+a value 1-200 characters. **Tags are not encrypted**, so that they can be searched: keep secrets out of them.
+
+### Budgets
+
+```python
+await rt.set_budget("namespace:acme", tokens=2_000_000, cost=150.0, period="month")
+await rt.set_budget("tenant:*", cost=20.0, period="day")          # every scope starting "tenant:"
+inv = await rt.submit(handler, data, budget={"tokens": 50_000})    # this invocation only
+```
+
+Model calls report their use with `ctx.record_usage` (the built-in agent loop and adapters do);
+`Runtime(prices={...})` turns tokens into cost. Use is counted by hour for every namespace (always) and every limit
+scope the invocation names. When a run has reached a budget it **pauses at its next step**, with the reason and an
+alert to your alert addresses; raise the budget (`rt.set_budget`, `rt.set_invocation_budget`, the console's
+**Budgets** page, `vsrt budget-set`) and resume it. A step already running is not interrupted, so a run may
+overshoot by one step. Periods are hour, day, week, month (UTC) or total. `rt.budgets()` and `rt.usage()` report.
+
+### MCP
+
+```python
+rt.expose_mcp(lookup_customer, description="Find a customer", input_schema={...})   # served at POST /mcp
+```
+
+The HTTP application serves the tools at `/mcp` (Streamable HTTP, JSON replies, no streams), behind the
+same tokens: the operator role is needed. A call starts an invocation (tagged `source:mcp`) and waits up to
+25 seconds; if it takes longer the reply names the invocation and the tool `vsrt_get_result` collects it.
+
+```python
+from vsruntime.mcp import MCPClient
+docs = MCPClient("https://tools.example.com/mcp", headers={"Authorization": "Bearer ..."})
+local = MCPClient(command=["python", "server.py"])                 # a program on standard input and output
+
+specs = await ctx.step("tool list", docs.tools)                    # recorded once
+row = await docs.call_step(ctx, "lookup", {"id": 7}, at_most_once=True)     # a durable step: mcp:<server>:<tool>
+out = await run_agent(ctx, model=model, tools=docs.as_tools(specs, needs_approval=["delete_record"]), messages=[...])
+```
+
+Servers that need to call back (sampling, elicitation) or push notifications are not supported.
+
+### Event sinks
+
+```python
+from vsruntime.sinks import WebhookSink, SqsSink, EventBridgeSink, KafkaSink, PubSubSink, EventHubsSink
+rt.sink(WebhookSink("https://example.com/hooks/runs", secret="..."), kinds=["completed", "failed"])
+rt.sink(KafkaSink(producer, "runs"), namespaces=["prod"], include_result=False)
+```
+
+Each event is a CloudEvents 1.0 document (`vsrt.invocation.completed`, `.failed`, `.cancelled`, `.paused`) with the
+invocation, namespace, tags, status and, unless left out, the result. The webhook sink signs the body with
+`X-VSRT-Signature: sha256=<hmac>`. Delivery is at least once: the event is written with the end of the invocation
+and sent by a worker, retried after a failure, and its `id` is the same on every attempt so the receiver can drop a
+repeat. FIFO queues get the id as the deduplication id and the invocation as the group. Set the same sinks on
+every process that runs a worker. A killed invocation sends no event.
+
+More sources:
+
+```python
+from vsruntime.sources import consume_pubsub, consume_eventhubs, eventbridge, consume_outbox
+await consume_pubsub(rt, "projects/p/subscriptions/s", on_message)       # acknowledged after the invocation is stored
+await consume_eventhubs(rt, eventhub_client, on_event)                    # checkpoint after it is stored
+eventbridge(rt, "bridge", on_event, api_key=KEY)                           # POST /v1/events/bridge, from an API destination
+await consume_outbox(rt, lambda: sqlite3.connect("app.db"), on_row, table="outbox")
+```
+
+For changes in a database, write a row to an *outbox table* in the same transaction as the change and let
+`consume_outbox` turn rows into invocations (the row id is the idempotency key); for the database's own log use Debezium
+into Kafka and `consume_kafka`.
 
 ## Flow control
 
@@ -518,10 +700,12 @@ await worker.stop()        # hands work in flight back at once
 
 - **Overview**: counts by status, the invocations that need a person,
   handlers with their versions, limits and their use.
+- **Approvals**: the inbox. Approve, reject with a comment, or hand over; deep links at `#/approvals/<id>`.
+- **Budgets**: what is set and used, usage over the last day, and a form to set one (administrators).
 - **Needs attention**: everything paused and everything failed, with the
   reason, and one button to resume or start again all of them; the alerts
   raised and whether each was delivered.
-- **Invocations**: filter by status, service, handler and key; open one by
+- **Invocations**: filter by status, service, handler, key and tag, or search; open one by
   id. With a status chosen, act on every invocation that matches: the first
   press counts them, the second does it.
 - **One invocation**: what it is waiting for, its live output as it is
@@ -771,7 +955,14 @@ not across regions.
   filter by what is inside an input or a result. Keys, names and statuses stay
   searchable.
 - **Other languages beyond TypeScript.** In the TypeScript SDK: tracing
-  spans, `record_usage`, `memo` and the agent loop are Python only.
+  spans, `record_usage`, `memo` and the agent loop are Python only, and so are
+  sagas, `continue_as_new`, approvals, sessions, tags and budgets: a TypeScript
+  handler cannot use them yet.
+- **Search inside inputs and results** (tags and the `q` search cover ids, keys,
+  handlers and tag values only).
+- **Chat-tool decisions beyond Slack.** Teams cards open the console; Slack buttons need
+  a Slack app set up by you. Single sign-on for the console is not built.
+- **MCP features beyond tools.** Resources, prompts, sampling and streamed replies.
 - **Replay of the model calls inside a Claude Agent SDK query.** Its loop
   runs in another program. A query that is tried again asks the model again;
   your own tools it calls are remembered and not repeated, but the tools
@@ -783,8 +974,8 @@ not across regions.
   publishing it needs the repository owner's npm account
   (see [Releasing](CONTRIBUTING.md#releasing)).
 
-Not exercised against the real thing: SQS, Kafka and AWS KMS were tested with
-stand-in clients, the chart was rendered and validated but not installed on a
+Not exercised against the real thing: SQS, SNS, EventBridge, Kafka, Pub/Sub,
+Event Hubs, Slack and AWS KMS were tested with stand-in clients and servers, the chart was rendered and validated but not installed on a
 cluster, and the model adapters and framework recipes were run against local
 stand-ins, not the providers.
 

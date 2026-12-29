@@ -24,9 +24,10 @@ from typing import Any, AsyncIterator, Callable
 from . import tracing
 from .context import _plain
 from .cron import Cron
-from .errors import Conflict, InvocationFailed, NotFound, Rejected
+from .errors import Conflict, InvocationFailed, NotAllowed, NotFound, Rejected
 from .retry import RetryPolicy
 from .store import TERMINAL, SqlStore, open_store
+from .store.features import check_tags
 
 log = logging.getLogger("vsruntime")
 
@@ -198,7 +199,8 @@ class Runtime:
 
     def __init__(self, store: str | SqlStore = "sqlite://", *, clock: Callable[[], float] = time.time,
                  pool_size: int | None = None, namespace: str = "default", encryption=None,
-                 retention: float | None = None, prices: dict | None = None, public_url: str | None = None):
+                 retention: float | None = None, prices: dict | None = None, public_url: str | None = None,
+                 approval_secret: str | None = None):
         """
         ``namespace``   the namespace new invocations go into unless one is named
         ``encryption``  a ``vsruntime.crypto.Encryption``; left out, it is taken
@@ -207,6 +209,8 @@ class Runtime:
         ``prices``      ``{model: (price of a million input tokens, of a million output tokens)}``,
                         to put a cost on model calls
         ``public_url``  where the console is served, for links in alerts
+        ``approval_secret``  signs the links sent to people so they can decide an approval from an email
+                        (or VSRT_APPROVAL_SECRET); without it notices carry no such links
         """
         self.store: SqlStore = open_store(store, pool_size=pool_size) if isinstance(store, str) else store
         if encryption is None:
@@ -219,6 +223,8 @@ class Runtime:
         self.retention = retention
         self.prices = dict(prices or {})
         self.public_url = (public_url or os.environ.get("VSRT_PUBLIC_URL") or "").rstrip("/")
+        self.approval_secret = approval_secret or os.environ.get("VSRT_APPROVAL_SECRET") or None
+        self.slack_signing_secret = os.environ.get("VSRT_SLACK_SIGNING_SECRET") or None
         self._handlers: dict[tuple[str, str], HandlerSpec] = {}
         self._versions: dict[tuple[str, str], dict[str, HandlerSpec]] = {}
         self._remote: dict[tuple[str, str], HandlerSpec] = {}
@@ -258,6 +264,16 @@ class Runtime:
 
     def handlers(self) -> list[HandlerSpec]:
         return list(self._handlers.values())
+
+    def expose_mcp(self, target, *, name: str | None = None, description: str = "", input_schema: dict | None = None,
+                   wait: float = 25.0, tags: dict | None = None) -> str:
+        """Make a handler a tool for MCP clients, served at ``/mcp`` by the HTTP application (see
+        ``vsruntime.mcp``). ``input_schema`` is the JSON Schema of its arguments, which become its input
+        (a ``key`` argument is added for entity and workflow handlers). Returns the tool's name."""
+        from .mcp import MCPServer
+        if not hasattr(self, "_mcp"):
+            self._mcp = MCPServer(self)
+        return self._mcp.expose(target, name=name, description=description, input_schema=input_schema, wait=wait, tags=tags)
 
     def _spec(self, target) -> HandlerSpec:
         spec = getattr(target, "target", None)
@@ -333,8 +349,14 @@ class Runtime:
     def _new_invocation(self, spec: HandlerSpec, input: Any, key: str | None, idempotency_key: str | None,
                         delay: float | None, headers: dict | None, parent_id: str | None,
                         limits: list | tuple | None = None, namespace: str | None = None,
-                        retention: float | None = None) -> dict:
+                        retention: float | None = None, tags: dict | None = None,
+                        budget: dict | None = None) -> dict:
         namespace = self._ns(namespace or self.namespace)
+        tags = check_tags(tags)
+        if budget is not None:
+            unknown = set(budget) - {"tokens", "cost"}
+            if unknown or not budget:
+                raise ValueError("a budget is {'tokens': n} or {'cost': x} or both")
         if key is not None and _SEP in str(key):
             raise ValueError("a key cannot contain the character 0x1f")
         if spec.needs_key and (key is None or key == ""):
@@ -359,6 +381,8 @@ class Runtime:
             "idempotency_key": scoped(namespace, idempotency_key),
             "namespace": namespace,
             "retention": retention,
+            "tags": tags or None,
+            "budget": budget,
             "limits": scopes,
             "version": spec.version,
             "parent_id": parent_id,
@@ -418,7 +442,8 @@ class Runtime:
     async def submit(self, target, input: Any = None, *, key: str | None = None,
                      idempotency_key: str | None = None, delay: float | None = None,
                      headers: dict | None = None, limits: list | tuple | None = None,
-                     namespace: str | None = None, retention: float | None = None) -> str:
+                     namespace: str | None = None, retention: float | None = None,
+                     tags: dict | None = None, budget: dict | None = None) -> str:
         """Start a handler and return the invocation id at once.
 
         With an ``idempotency_key``, asking twice starts it once and returns
@@ -426,10 +451,13 @@ class Runtime:
         ``limits`` names the scopes whose limits it runs under (``set_limit``).
         ``namespace`` keeps it, its state and what it calls apart from other
         namespaces. ``retention`` is how many seconds it is kept after it ends.
+        ``tags`` (``{"customer": "acme"}``) label it for search; ``budget``
+        (``{"tokens": 200_000, "cost": 5.0}``) is what its model calls may spend
+        before it pauses for a person.
         """
         spec = await self._resolve(target)
         inv = self._new_invocation(spec, input, key, idempotency_key, delay, headers, None, limits,
-                                   namespace, retention)
+                                   namespace, retention, tags, budget)
         inv_id, created = await self._db(self.store.submit, inv, self.clock())
         self._poke()
         if created:
@@ -628,7 +656,8 @@ class Runtime:
             raise Conflict("a workflow runs once for each key and cannot be started again")
         ns = row.get("namespace") or "default"
         inv = self._new_invocation(spec, row["input"], unscoped(row["obj_key"]), None, None, None, None,
-                                   namespace=ns, retention=row.get("retention"))
+                                   namespace=ns, retention=row.get("retention"), tags=row.get("tags"),
+                                   budget=row.get("budget"))
         inv["limits"] = row.get("limits") or inv["limits"]
         inv_id, _ = await self._db(self.store.submit, inv, self.clock())
         return inv_id
@@ -721,15 +750,158 @@ class Runtime:
 
     async def list(self, *, status: str | None = None, service: str | None = None, key: str | None = None,
                    parent: str | None = None, handler: str | None = None, namespace=None,
+                   tags: dict | None = None, q: str | None = None,
                    limit: int = 100, offset: int = 0) -> list[dict]:
         """Invocations, newest first. ``namespace`` is one name or a list; left out, every namespace.
-        A ``key`` is looked up in the one namespace given (or the runtime's own)."""
+        A ``key`` is looked up in the one namespace given (or the runtime's own).
+        ``tags={"customer": "acme"}`` keeps those carrying all the tags given (``"*"`` for any value);
+        ``q`` looks for a text in the id, key, handler, service and tag values."""
         spaces = self._spaces(namespace)
         if key is not None:
             key = scoped(spaces[0] if spaces and len(spaces) == 1 else self.namespace, key)
         rows = await self._db(self.store.list, status=status, service=service, key=key, parent=parent,
-                              handler=handler, namespaces=spaces, limit=limit, offset=offset)
+                              handler=handler, namespaces=spaces, tags=tags, q=q, limit=limit, offset=offset)
         return [self._present(r) for r in rows]
+
+    # ----------------------------------------------------------------- tags
+
+    async def tag(self, invocation_id: str, tags: dict) -> dict:
+        """Add tags to an invocation, ended ones included. Returns all its tags."""
+        ns = await self._space_of(invocation_id)
+        out = await self._db(self.store.set_tags, invocation_id, tags)
+        await self._record("tag", invocation_id, namespace=ns, detail=check_tags(tags))
+        return out
+
+    async def untag(self, invocation_id: str, *names: str) -> dict:
+        ns = await self._space_of(invocation_id)
+        out = await self._db(self.store.remove_tags, invocation_id, list(names))
+        await self._record("untag", invocation_id, namespace=ns, detail=list(names))
+        return out
+
+    async def tag_names(self, namespace=None) -> list[dict]:
+        """The tag names in use and how many invocations carry each."""
+        return await self._db(self.store.tag_names, self._spaces(namespace))
+
+    async def tag_values(self, name: str, namespace=None) -> list[dict]:
+        return await self._db(self.store.tag_values, name, self._spaces(namespace))
+
+    # -------------------------------------------------------------- budgets
+
+    async def set_budget(self, scope: str, *, tokens: int | None = None, cost: float | None = None,
+                         period: str = "day") -> None:
+        """Limit what model calls may spend under a scope: ``"namespace:acme"``, or a limit scope such as
+        ``"tenant:acme"``; a name ending in ``*`` covers every scope that starts with it. Each invocation
+        that reaches the limit pauses at its next step, with a notice, for a person to raise the limit and
+        resume it. ``tokens`` counts input and output tokens together; ``cost`` needs ``Runtime(prices=...)``
+        or a cost given to ``ctx.record_usage``. ``period`` is hour, day, week, month (UTC) or total."""
+        await self._db(self.store.set_budget, scope, period, tokens, cost)
+        self._budget_edits = getattr(self, "_budget_edits", 0) + 1       # workers here look again at once
+        await self._record("set budget", scope, detail={"tokens": tokens, "cost": cost, "period": period})
+
+    async def remove_budget(self, scope: str) -> bool:
+        ok = await self._db(self.store.remove_budget, scope)
+        await self._record("remove budget", scope)
+        return ok
+
+    async def budgets(self) -> list[dict]:
+        """Every budget, with what has been used in its current period."""
+        return await self._db(self.store.budgets)
+
+    async def usage(self, scope: str | None = None, *, since: float | None = None, namespace=None) -> list[dict]:
+        """Tokens and cost by scope and by hour. Each namespace is always counted, as ``namespace:<name>``."""
+        return await self._db(self.store.usage, scope, since, self._spaces(namespace))
+
+    async def set_invocation_budget(self, invocation_id: str, *, tokens: int | None = None,
+                                    cost: float | None = None) -> None:
+        """Change what one invocation may spend (to let a paused one go on)."""
+        ns = await self._space_of(invocation_id)
+        budget = {k: v for k, v in (("tokens", tokens), ("cost", cost)) if v is not None} or None
+        await self._db(self.store.set_invocation_budget, invocation_id, budget)
+        await self._record("set invocation budget", invocation_id, namespace=ns, detail=budget)
+
+    # ------------------------------------------------------------ approvals
+
+    async def approvals(self, *, status: str | None = "open", namespace=None, identities: list[str] | None = None,
+                        invocation: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
+        """The approvals inbox, newest first. ``identities`` (a person's name and their groups) keeps
+        the ones that person may decide. ``status`` is open, approved, rejected, expired or cancelled."""
+        return await self._db(self.store.approvals, status=status, namespaces=self._spaces(namespace),
+                              identities=identities, invocation=invocation, limit=limit, offset=offset)
+
+    async def get_approval(self, approval_id: str) -> dict:
+        a = await self._db(self.store.get_approval, approval_id)
+        if a is None:
+            raise NotFound(approval_id)
+        return a
+
+    async def decide_approval(self, approval_id: str, decision: str, *, by: str, comment: str | None = None,
+                              identities: list[str] | None = None) -> dict:
+        """Approve or reject. ``decision`` is 'approved' or 'rejected'. With ``identities`` (who ``by`` is:
+        a name and groups), only someone the approval is assigned to may decide it; left out, the check is
+        skipped, for code you trust."""
+        a = await self._db(self.store.decide_approval, approval_id, decision, by, comment, self.clock(),
+                           identities=identities)
+        self._poke()
+        await self._record(f"approval {decision}", a["invocation_id"], namespace=a["namespace"],
+                           detail={"approval": approval_id, "by": by, "comment": comment})
+        return a
+
+    async def approve(self, approval_id: str, *, by: str, comment: str | None = None, identities=None) -> dict:
+        return await self.decide_approval(approval_id, "approved", by=by, comment=comment, identities=identities)
+
+    async def reject(self, approval_id: str, *, by: str, comment: str | None = None, identities=None) -> dict:
+        return await self.decide_approval(approval_id, "rejected", by=by, comment=comment, identities=identities)
+
+    async def delegate_approval(self, approval_id: str, to: list[str] | str, *, by: str, identities=None) -> dict:
+        """Hand an open approval to others (names or groups). Those it was with can no longer decide it."""
+        to = [to] if isinstance(to, str) else list(to)
+        a = await self._db(self.store.delegate_approval, approval_id, to, by, self.clock(), identities=identities)
+        await self._record("approval delegated", a["invocation_id"], namespace=a["namespace"],
+                           detail={"approval": approval_id, "by": by, "to": to})
+        return a
+
+    async def _escalate_approvals(self) -> int:
+        return len(await self._db(self.store.escalate_due, self.clock()))
+
+    def approval_link(self, approval_id: str, who: str, decision: str | None = None) -> str | None:
+        """An address where ``who`` can decide an approval without signing in. It carries a signature, so it
+        cannot be made up; anyone holding it can decide as ``who`` (and only if ``who`` may decide). None
+        without ``approval_secret`` and ``public_url``."""
+        if not self.approval_secret or not self.public_url:
+            return None
+        from urllib.parse import quote
+        link = f"{self.public_url}/approve/{quote(approval_id, safe='')}?who={quote(who, safe='')}&sig={self._link_sig(approval_id, who)}"
+        return link + (f"&d={decision}" if decision else "")
+
+    def _link_sig(self, approval_id: str, who: str) -> str:
+        import hmac as _hmac
+        return _hmac.new((self.approval_secret or "").encode(), f"{approval_id}|{who}".encode(), hashlib.sha256).hexdigest()[:40]
+
+    def link_valid(self, approval_id: str, who: str, sig: str) -> bool:
+        import hmac as _hmac
+        return bool(self.approval_secret) and _hmac.compare_digest(self._link_sig(approval_id, who), sig or "")
+
+    # ------------------------------------------------------------- sessions
+
+    async def session_history(self, session_id: str, *, namespace: str | None = None, limit: int | None = None) -> dict:
+        """What a session holds: ``{"summary", "messages": [{"seq", "message"}], "count"}``."""
+        return await self._db(self.store.session_get, self._ns(namespace or self.namespace), session_id, limit)
+
+    async def sessions(self, *, namespace=None, limit: int = 100, offset: int = 0) -> list[dict]:
+        return await self._db(self.store.sessions, self._spaces(namespace), limit, offset)
+
+    async def append_to_session(self, session_id: str, *messages: dict, namespace: str | None = None) -> None:
+        """Add messages to a session from outside a handler."""
+        ns = self._ns(namespace or self.namespace)
+        await self._db(self.store.session_write, ns, session_id,
+                       [("append", [_plain(m, "a session message") for m in messages])], self.clock())
+
+    async def erase_session(self, session_id: str, *, namespace: str | None = None) -> dict:
+        """Remove a session and every message in it."""
+        ns = self._ns(namespace or self.namespace)
+        out = await self._db(self.store.erase_session, ns, session_id)
+        await self._record("erase session", session_id, namespace=ns, detail=out)
+        return out
 
     async def journal(self, invocation_id: str) -> list[dict]:
         return await self._db(self.store.journal, invocation_id)
@@ -887,33 +1059,181 @@ class Runtime:
         """Tell an address when an invocation needs attention.
 
         ``paused`` is sent when an invocation stops for a person to decide
-        (a step whose outcome is unknown, or retries that ran out under
-        ``on_exhausted="pause"``); ``failed`` when one fails for good. The
+        (a step whose outcome is unknown, retries that ran out under
+        ``on_exhausted="pause"``, or a spent budget); ``failed`` when one fails
+        for good; ``approval`` when an approval is asked for, handed on or
+        escalated; ``completed`` and ``cancelled`` when one ends that way. The
         notice is written in the same transaction as the change and sent by a
         worker, again and again with growing gaps until the address answers
         with success, so none is lost if the address is down for a while.
 
         ``format="json"`` posts ``{kind, invocation_id, namespace, service,
-        handler, reason, at, url}``; ``format="slack"`` posts a Slack message
-        to an incoming-webhook address. Also set by VSRT_ALERT_WEBHOOK and
-        VSRT_ALERT_SLACK_WEBHOOK.
+        handler, reason, at, url}`` (and the approval, for ``approval``);
+        ``format="slack"`` posts a Slack message to an incoming-webhook address
+        (with Approve and Reject buttons when ``VSRT_SLACK_SIGNING_SECRET`` is
+        set and the Slack app's interactivity points at ``/v1/integrations/slack``);
+        ``format="teams"`` posts a card to a Teams webhook. Also set by
+        VSRT_ALERT_WEBHOOK and VSRT_ALERT_SLACK_WEBHOOK.
         """
         if not url.startswith(("http://", "https://")):
             raise ValueError("an alert address starts with http:// or https://")
-        if format not in ("json", "slack"):
-            raise ValueError("format is 'json' or 'slack'")
-        self._alert_to.append({"id": hashlib.sha256(url.encode()).hexdigest()[:12], "url": url, "kinds": set(kinds), "format": format, "headers": dict(headers or {}),
-                               "namespaces": None if namespaces is None else set(namespaces)})
+        if format not in ("json", "slack", "teams"):
+            raise ValueError("format is 'json', 'slack' or 'teams'")
+        headers = dict(headers or {})
+        self._add_destination(hashlib.sha256(url.encode()).hexdigest()[:12], kinds, namespaces,
+                              lambda a: self._post(url, self._alert_body(a, format), headers))
+
+    def _add_destination(self, ident: str, kinds, namespaces, send: Callable) -> None:
+        self._alert_to.append({"id": ident, "kinds": set(kinds), "namespaces": None if namespaces is None else set(namespaces),
+                               "send": send})
+
+    def notify_email(self, *, host: str, sender: str, to: list[str] | str = (), port: int = 587,
+                     username: str | None = None, password: str | None = None, starttls: bool = True,
+                     ssl: bool = False, kinds: tuple | list = ("approval",), directory: dict | Callable | None = None,
+                     namespaces: list | None = None) -> None:
+        """Send notices by email. An approval goes to each person it is assigned to (an assignee that
+        contains '@', or ``email:name@example.com``, or a name or group ``directory`` maps to addresses:
+        a dict of name to list, or a function of the name). With ``approval_secret`` and ``public_url``
+        set, each message carries the person's own links to approve or reject without signing in.
+        Other kinds go to ``to``."""
+        to = [to] if isinstance(to, str) else list(to)
+
+        def addresses(name: str) -> list[str]:
+            found = directory(name) if callable(directory) else (directory or {}).get(name)
+            if found:
+                return [found] if isinstance(found, str) else list(found)
+            name = name[6:] if name.startswith("email:") else name
+            return [name] if "@" in name else []
+
+        def send(a: dict) -> None:
+            import smtplib
+            from email.message import EmailMessage
+            letters = []
+            if a["kind"] == "approval":
+                ap = self.store.get_approval((a.get("detail") or {}).get("approval", ""))
+                if ap is None:
+                    return
+                event = (a.get("detail") or {}).get("event")
+                who = (a.get("detail") or {}).get("to") if event in ("escalated", "delegated") else ap["assignees"]
+                for person in who or []:
+                    for addr in addresses(person):
+                        letters.append((addr, person, ap))
+            else:
+                letters = [(addr, None, None) for addr in to]
+            if not letters:
+                return
+            smtp = (smtplib.SMTP_SSL if ssl else smtplib.SMTP)(host, port, timeout=15)
+            try:
+                if starttls and not ssl:
+                    smtp.starttls()
+                if username:
+                    smtp.login(username, password or "")
+                for addr, person, ap in letters:
+                    msg = EmailMessage()
+                    msg["From"], msg["To"] = sender, addr
+                    if ap is not None:
+                        msg["Subject"] = f"Approval needed: {ap['title']}"
+                        lines = [ap["title"], ""]
+                        if ap.get("detail") is not None:
+                            lines += [json.dumps(ap["detail"], indent=2, default=str)[:2000], ""]
+                        for label, d in (("Approve", "approved"), ("Reject", "rejected")):
+                            link = self.approval_link(ap["id"], person, d)
+                            if link:
+                                lines.append(f"{label}: {link}")
+                        if not self.approval_secret and self.public_url:
+                            lines.append(f"Open it: {self.public_url}/#/approvals/{ap['id']}")
+                        msg.set_content("\n".join(lines))
+                    else:
+                        msg["Subject"] = f"{a['kind']}: {a['service']}.{a['handler']}"
+                        msg.set_content(f"{a['service']}.{a['handler']} {a['kind']}\n{a.get('reason') or ''}\n"
+                                        + (f"{self.public_url}/#/invocations/{a['invocation_id']}" if self.public_url else a["invocation_id"]))
+                    smtp.send_message(msg)
+            finally:
+                smtp.quit()
+
+        self._add_destination("email:" + hashlib.sha256(f"{host}:{sender}".encode()).hexdigest()[:10], kinds, namespaces, send)
+
+    def sink(self, sink, *, kinds: tuple | list = ("completed", "failed", "cancelled"), namespaces: list | None = None,
+             include_result: bool = True) -> None:
+        """Publish an event when an invocation ends: ``sink`` is one of ``vsruntime.sinks`` (a signed webhook,
+        SQS, SNS, EventBridge, Kafka, Pub/Sub, Event Hubs) or any object with ``ident`` and ``send(event)``.
+        The event is a CloudEvents 1.0 document. Delivery is at least once, written with the end of the
+        invocation and sent by a worker with retries; the event's ``id`` is the same on every attempt, so a
+        receiver can drop a repeat. Set the same sinks on every process that runs a worker: the one that
+        ends an invocation decides whether to write its event. A killed invocation sends none."""
+        kinds = tuple(kinds)
+        if not set(kinds) <= {"completed", "failed", "cancelled", "paused"}:
+            raise ValueError("kinds are completed, failed, cancelled and paused")
+        self._add_destination("sink:" + sink.ident, kinds, namespaces,
+                              lambda a: sink.send(self._event(a, include_result)))
+
+    def event_kinds(self) -> tuple:
+        """The kinds of ending that some sink or address wants written down."""
+        return tuple(sorted({k for d in self._alert_to for k in d["kinds"] if k in ("completed", "cancelled")}))
+
+    def _event(self, a: dict, include_result: bool) -> dict:
+        import datetime
+        row = self.store.get(a["invocation_id"]) or {}
+        data = {"invocation_id": a["invocation_id"], "namespace": a["namespace"], "service": a["service"],
+                "handler": a["handler"], "key": unscoped(row.get("obj_key")), "status": row.get("status"),
+                "tags": row.get("tags"), "error": row.get("error"), "created_at": row.get("created_at"),
+                "completed_at": row.get("completed_at"), "reason": a.get("reason") or None}
+        if include_result:
+            data["result"] = row.get("result")
+        return {"specversion": "1.0", "id": a["id"], "source": f"vsrt/{a['namespace']}/{a['service']}.{a['handler']}",
+                "type": f"vsrt.invocation.{a['kind']}", "subject": a["invocation_id"],
+                "time": datetime.datetime.fromtimestamp(a["at"], datetime.timezone.utc).isoformat(),
+                "datacontenttype": "application/json", "data": data}
 
     def _alert_body(self, a: dict, form: str) -> dict:
         link = f"{self.public_url}/#/invocations/{a['invocation_id']}" if self.public_url else None
+        if a["kind"] == "approval":
+            return self._approval_body(a, form)
+        what = {"paused": "needs a decision", "failed": "failed", "completed": "completed", "cancelled": "was cancelled"}.get(a["kind"], a["kind"])
         if form == "slack":
-            what = "needs a decision" if a["kind"] == "paused" else "failed"
             text = (f"*{a['service']}.{a['handler']}* {what}" + (f" in `{a['namespace']}`" if a["namespace"] != "default" else "")
                     + f"\n{a['reason'] or ''}\n" + (f"<{link}|Open it>" if link else f"`{a['invocation_id']}`"))
             return {"text": text}
+        if form == "teams":
+            return self._teams_card(f"{a['service']}.{a['handler']} {what}", a["reason"] or "", [("Open it", link)] if link else [])
         return {"kind": a["kind"], "invocation_id": a["invocation_id"], "namespace": a["namespace"],
                 "service": a["service"], "handler": a["handler"], "reason": a["reason"], "at": a["at"], "url": link}
+
+    @staticmethod
+    def _teams_card(title: str, text: str, links: list) -> dict:
+        return {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": {
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.4",
+            "body": [{"type": "TextBlock", "text": title, "weight": "Bolder", "wrap": True},
+                     *([{"type": "TextBlock", "text": text, "wrap": True}] if text else [])],
+            "actions": [{"type": "Action.OpenUrl", "title": t, "url": u} for t, u in links if u]}}]}
+
+    def _approval_body(self, a: dict, form: str) -> dict:
+        d = a.get("detail") or {}
+        ap = self.store.get_approval(d.get("approval", "")) or {"id": d.get("approval"), "title": a.get("reason"), "assignees": [],
+                                                                "status": "unknown", "detail": None, "level": 0}
+        event = d.get("event", "requested")
+        headline = {"requested": "Approval needed", "escalated": "Approval escalated (nobody has answered)",
+                    "delegated": "Approval handed on"}.get(event, "Approval")
+        link = f"{self.public_url}/#/approvals/{ap['id']}" if self.public_url else None
+        if form == "slack":
+            who = ", ".join(ap["assignees"]) or "anyone who may"
+            text = f"*{headline}:* {ap['title']}\nFor: {who}" + (f"\n```{json.dumps(ap['detail'], default=str)[:600]}```" if ap.get("detail") is not None else "")
+            blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+            if self.slack_signing_secret:
+                blocks.append({"type": "actions", "elements": [
+                    {"type": "button", "text": {"type": "plain_text", "text": "Approve"}, "style": "primary",
+                     "action_id": "vsrt_approved", "value": ap["id"]},
+                    {"type": "button", "text": {"type": "plain_text", "text": "Reject"}, "style": "danger",
+                     "action_id": "vsrt_rejected", "value": ap["id"]}]})
+            elif link:
+                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"<{link}|Open it to decide>"}})
+            return {"text": f"{headline}: {ap['title']}", "blocks": blocks}
+        if form == "teams":
+            return self._teams_card(f"{headline}: {ap['title']}", f"For: {', '.join(ap['assignees']) or 'anyone who may'}",
+                                    [("Open it to decide", link)] if link else [])
+        return {"kind": "approval", "event": event, "invocation_id": a["invocation_id"], "namespace": a["namespace"],
+                "service": a["service"], "handler": a["handler"], "at": a["at"], "url": link,
+                "approval": {k: ap.get(k) for k in ("id", "title", "detail", "assignees", "status", "level")}}
 
     @staticmethod
     def _post(url: str, body: dict, headers: dict) -> None:
@@ -936,7 +1256,7 @@ class Runtime:
                 if dest["id"] in had:
                     continue                    # this address already has it; only the one that failed is tried again
                 try:
-                    await asyncio.to_thread(self._post, dest["url"], self._alert_body(a, dest["format"]), dest["headers"])
+                    await asyncio.to_thread(dest["send"], a)
                     had.append(dest["id"])
                 except Exception as exc:
                     ok = False

@@ -5,12 +5,13 @@ import asyncio
 import logging
 import os
 import socket
+import time
 import uuid
 from functools import partial
 
 from . import tracing
 from .context import _CURRENT, Context, _plain
-from .errors import (Cancelled, LeaseLost, NonDeterminismError, TerminalError, _Pause, _Retry, _Suspend)
+from .errors import (Cancelled, LeaseLost, NonDeterminismError, TerminalError, _Continue, _Pause, _Retry, _Suspend)
 from .retry import RetryPolicy
 
 log = logging.getLogger("vsruntime")
@@ -61,6 +62,8 @@ class Worker:
                                          "parked": 0, "taken_over": 0}
         self._main: asyncio.Task | None = None
         self._beat: asyncio.Task | None = None
+        self._budgets_at = -1e9
+        self._budgets_set = False
 
     # ------------------------------------------------------------ lifecycle
 
@@ -147,7 +150,8 @@ class Worker:
         while not self._stopping:
             await asyncio.sleep(self.upkeep_interval)
             ticks += 1
-            for job in (rt._fire_schedules, rt._send_alerts, rt._upkeep if ticks % 30 == 1 else None):
+            for job in (rt._fire_schedules, rt._escalate_approvals, rt._send_alerts,
+                        rt._upkeep if ticks % 30 == 1 else None):
                 if job is None:
                     continue
                 try:
@@ -209,7 +213,7 @@ class Worker:
         self.count("claimed")
 
         async def finish(status, result=None, error=None):
-            await self._db(store.finish, inv_id, epoch, status, result, error, now(), parent)
+            await self._db(store.finish, inv_id, epoch, status, result, error, now(), parent, rt.event_kinds())
 
         try:
             if spec is None and versions and not await self._db(store.journal, inv_id):
@@ -232,6 +236,12 @@ class Worker:
             if ctx._cancel and not journal:
                 await finish("cancelled", error=Cancelled("cancelled before it started").to_json())
                 return
+            if not ctx._cancel and (row.get("budget") or await self._budgets_on()):
+                why = await self._db(store.budget_over, inv_id, now())
+                if why:                  # nothing has been spent since: it waits for a person to raise the budget
+                    self.count("budget_paused")
+                    await self._db(store.pause_running, inv_id, epoch, why, now())
+                    return
             token = _CURRENT.set(ctx)
             tracing_span = tracing.run_span(row)
             span = tracing_span.__enter__()
@@ -253,6 +263,11 @@ class Worker:
                         await ctx._flush()
                     ctx._released = True
                 tracing.end_run(span, "completed")
+            except _Continue as again:
+                self.count("continued")
+                tracing.end_run(span, "continued")
+                await self._db(store.continue_as_new, inv_id, epoch, again.input, now())
+                return
             except _Suspend:
                 self.count("parked")
                 tracing.end_run(span, "parked")
@@ -265,8 +280,8 @@ class Worker:
                 return
             except _Pause as p:
                 tracing.end_run(span, "paused")
-                if not p.stored:      # an operator asked for it: nobody needs telling
-                    await self._db(store.pause_running, inv_id, epoch, p.reason, now(), alert=False)
+                if not p.stored:      # an operator asked for it: nobody needs telling (a spent budget is told)
+                    await self._db(store.pause_running, inv_id, epoch, p.reason, now(), alert=p.alert)
                 return
             except Cancelled as exc:
                 tracing.end_run(span, "cancelled")
@@ -315,6 +330,16 @@ class Worker:
             # The store failed. Leave the invocation; its lease runs out and it is taken up again.
             log.exception("invocation %s: could not record its outcome", inv_id)
 
+    async def _budgets_on(self) -> bool:
+        """Is any budget set? Looked at once in a few seconds, not at every start."""
+        t = time.monotonic()
+        edits = getattr(self.runtime, "_budget_edits", 0)
+        if t - self._budgets_at > 5.0 or edits != getattr(self, "_seen_edits", 0):
+            self._seen_edits = edits
+            self._budgets_at = t
+            self._budgets_set = bool(await self._db(self.runtime.store.budgets_exist))
+        return self._budgets_set
+
     async def _give_up(self, spec, inv_id, epoch, parent, failures, error) -> None:
         store, now = self.runtime.store, self.runtime.clock
         last = (error or {}).get("message", "")
@@ -323,4 +348,5 @@ class Worker:
             await self._db(store.pause_running, inv_id, epoch, message, now())
         else:
             await self._db(store.finish, inv_id, epoch, "failed", None,
-                           {"code": "retries_exhausted", "message": message, "data": None}, now(), parent)
+                           {"code": "retries_exhausted", "message": message, "data": None}, now(), parent,
+                           self.runtime.event_kinds())
