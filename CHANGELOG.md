@@ -3,7 +3,7 @@
 Notable changes to VS Agent Runtime. Versions follow [semantic versioning](https://semver.org/);
 until 1.0 a minor version may change the API.
 
-## 0.4.0 - not yet released
+## 0.4.0 - 2026-12-29
 
 Migration 4 adds columns and tables, and runs when a 0.4 server or worker first
 opens the database. Move every Python process to 0.4 together: running 0.3 workers
